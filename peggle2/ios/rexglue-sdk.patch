@@ -7071,7 +7071,7 @@ index 316eb00..ce2cbf5 100644
  
  #elif REX_ARCH_ARM64
 diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
-index b52bf39..83722de 100644
+index b52bf39..6a011d0 100644
 --- a/src/core/memory_posix.cpp
 +++ b/src/core/memory_posix.cpp
 @@ -9,6 +9,8 @@
@@ -7155,6 +7155,17 @@ index b52bf39..83722de 100644
  
    if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
        (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+@@ -483,6 +518,10 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
+     shm_unlink(full_path.c_str());
+     return kFileMappingHandleInvalid;
+   }
++  // Unlink immediately: the open fd keeps the object alive for mmap, and the
++  // kernel frees it when the process exits. Otherwise every crash/hard exit
++  // leaves a multi-GB file in RAM-backed /dev/shm.
++  shm_unlink(full_path.c_str());
+   return static_cast<FileMappingHandle>(ret);
+ #endif
+ }
 diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
 index b4b885a..b95eb86 100644
 --- a/src/core/socket_posix.cpp
@@ -7310,7 +7321,7 @@ index 87f1960..955c223 100644
 +
  }  // namespace rex::net
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..794fac9 100644
+index 9ac8d15..a07def0 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -13,6 +13,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
@@ -7373,7 +7384,201 @@ index 9ac8d15..794fac9 100644
  
  class PosixConditionBase {
   public:
-@@ -638,7 +628,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -330,45 +320,42 @@ class PosixConditionBase {
+       return std::make_pair(result, 0);
+     }
+ 
+-    auto start_time = std::chrono::steady_clock::now();
+-    auto end_time = (timeout == std::chrono::milliseconds::max())
+-                        ? std::chrono::steady_clock::time_point::max()
+-                        : start_time + timeout;
++    const bool infinite = timeout == std::chrono::milliseconds::max();
++    const auto end_time = infinite ? std::chrono::steady_clock::time_point::max()
++                                   : std::chrono::steady_clock::now() + timeout;
++
++    // Lock in a global (address) order, each handle once. Every other path
++    // holds at most one handle mutex, so blocking here cannot deadlock, and
++    // there is no trylock/yield spin.
++    std::vector<PosixConditionBase*> lock_order(handles);
++    std::sort(lock_order.begin(), lock_order.end());
++    lock_order.erase(std::unique(lock_order.begin(), lock_order.end()), lock_order.end());
++
++    // Register as a multi-waiter so NotifyAll() wakes us (see below).
++    multi_waiters_.fetch_add(1, std::memory_order_seq_cst);
++    struct MultiWaiterGuard {
++      ~MultiWaiterGuard() { multi_waiters_.fetch_sub(1, std::memory_order_seq_cst); }
++    } multi_waiter_guard;
+ 
+     while (true) {
++      // Snapshot the generation before checking state: any Signal after this
++      // point bumps it, so the wait below cannot miss a wakeup.
++      uint64_t generation;
++      {
++        std::lock_guard<std::mutex> guard(multi_wait_mutex_);
++        generation = multi_wait_generation_;
++      }
++
+       size_t first_signaled = std::numeric_limits<size_t>::max();
+       bool condition_met = false;
+-      bool all_locked = true;
+ 
+       std::vector<std::unique_lock<std::mutex>> locks;
+-      locks.reserve(handles.size());
+-
+-      for (size_t i = 0; i < handles.size(); ++i) {
+-#if REX_PLATFORM_LINUX
+-        auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
+-        int result = pthread_mutex_trylock(native_mutex);
+-        if (result == 0 || result == EOWNERDEAD) {
+-          if (result == EOWNERDEAD) {
+-            pthread_mutex_consistent(native_mutex);
+-          }
+-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
+-        } else {
+-          all_locked = false;
+-          break;
+-        }
+-#else
+-        locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
++      locks.reserve(lock_order.size());
++      for (auto* handle : lock_order) {
++        locks.push_back(handle->LockMutex());
+         if (!locks.back().owns_lock()) {
+-          all_locked = false;
+-          break;
++          return std::make_pair<WaitResult, size_t>(WaitResult::kFailed, 0);
+         }
+-#endif
+-      }
+-
+-      if (!all_locked) {
+-        locks.clear();
+-        std::this_thread::yield();
+-        continue;
+       }
+ 
+       if (wait_all) {
+@@ -406,18 +393,20 @@ class PosixConditionBase {
+ 
+       locks.clear();
+ 
+-      auto now = std::chrono::steady_clock::now();
+-      if (now >= end_time) {
++      if (!infinite && std::chrono::steady_clock::now() >= end_time) {
+         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+       }
+ 
+-      if (timeout == std::chrono::milliseconds::max()) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      // Block until some handle changes state (or the deadline passes),
++      // instead of polling every millisecond.
++      std::unique_lock<std::mutex> guard(multi_wait_mutex_);
++      auto changed = [&] { return multi_wait_generation_ != generation; };
++      if (infinite) {
++        multi_wait_cond_.wait(guard, changed);
+       } else {
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+-        std::this_thread::sleep_for(sleep_time);
++        multi_wait_cond_.wait_until(guard, end_time, changed);
+       }
++      // Loop: re-check state; a timed-out wait returns kTimeout above.
+     }
+   }
+ 
+@@ -428,8 +417,46 @@ class PosixConditionBase {
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++
++  // Call with mutex_ held after any change to signaled state. Wakes waiters
++  // on this handle and any WaitMultiple() callers.
++  void NotifyAll() {
++    cond_.notify_all();
++    if (multi_waiters_.load(std::memory_order_seq_cst) != 0) {
++      {
++        std::lock_guard<std::mutex> guard(multi_wait_mutex_);
++        ++multi_wait_generation_;
++      }
++      multi_wait_cond_.notify_all();
++    }
++  }
++
++  // Locks mutex_, recovering it if a previous owner died (robust mutex on
++  // Linux). Returns a non-owning lock on failure.
++  std::unique_lock<std::mutex> LockMutex() {
++#if REX_PLATFORM_LINUX
++    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
++    int result = pthread_mutex_lock(native_mutex);
++    if (result == EOWNERDEAD) {
++      pthread_mutex_consistent(native_mutex);
++    } else if (result != 0) {
++      return std::unique_lock<std::mutex>();
++    }
++    return std::unique_lock<std::mutex>(mutex_, std::adopt_lock);
++#else
++    return std::unique_lock<std::mutex>(mutex_);
++#endif
++  }
++
+   std::condition_variable cond_;
+   std::mutex mutex_;
++
++  // Shared by all handles: WaitMultiple() blocks on this instead of polling.
++  // Lock order is handle mutex_ -> multi_wait_mutex_, never the reverse.
++  static inline std::atomic<uint32_t> multi_waiters_{0};
++  static inline std::mutex multi_wait_mutex_;
++  static inline std::condition_variable multi_wait_cond_;
++  static inline uint64_t multi_wait_generation_ = 0;
+ };
+ 
+ // There really is no native POSIX handle for a single wait/signal construct
+@@ -449,7 +476,7 @@ class PosixCondition<Event> : public PosixConditionBase {
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -486,7 +513,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+       *out_previous_count = count_;
+     }
+     count_ += release_count;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -494,7 +521,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   inline bool signaled() const override { return count_ > 0; }
+   inline void post_execution() override {
+     count_--;
+-    cond_.notify_all();
++    NotifyAll();
+   }
+   uint32_t count_;
+   const uint32_t maximum_count_;
+@@ -518,7 +545,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
+       --count_;
+       // Free to be acquired by another thread
+       if (count_ == 0) {
+-        cond_.notify_all();
++        NotifyAll();
+       }
+       return true;
+     }
+@@ -550,7 +577,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
+   bool Signal() override {
+     std::lock_guard<std::mutex> lock(mutex_);
+     signal_ = true;
+-    cond_.notify_all();
++    NotifyAll();
+     return true;
+   }
+ 
+@@ -638,7 +665,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
          state_(State::kUninitialized),
          suspend_count_(0) {
  #if defined(__APPLE__)
@@ -7384,7 +7589,7 @@ index 9ac8d15..794fac9 100644
  #else
      sem_init(&suspend_sem_, 0, 0);
  #endif
-@@ -655,6 +647,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -655,6 +684,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
        pthread_attr_destroy(&attr);
        return false;
      }
@@ -7392,7 +7597,7 @@ index 9ac8d15..794fac9 100644
      if (params.initial_priority != 0) {
        sched_param sched{};
        sched.sched_priority = params.initial_priority + 1;
-@@ -667,6 +660,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -667,6 +697,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
          return false;
        }
      }
@@ -7400,7 +7605,7 @@ index 9ac8d15..794fac9 100644
      if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
        pthread_attr_destroy(&attr);
        return false;
-@@ -684,7 +678,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -684,7 +715,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
          state_(State::kRunning),
          suspend_count_(0) {
  #if defined(__APPLE__)
@@ -7411,7 +7616,7 @@ index 9ac8d15..794fac9 100644
  #else
      sem_init(&suspend_sem_, 0, 0);
  #endif
-@@ -694,6 +690,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -694,6 +727,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
    }
  
    virtual ~PosixCondition() {
@@ -7424,7 +7629,7 @@ index 9ac8d15..794fac9 100644
      // Match Canary/Edge behavior.
      // Force-cancel/join from the condition destructor can self-join/crash
      // depending on shutdown ordering, so threads must be stopped explicitly.
-@@ -833,6 +835,20 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -833,6 +872,20 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    void set_priority(int new_priority) {
      WaitStarted();
@@ -7445,7 +7650,7 @@ index 9ac8d15..794fac9 100644
      sched_param param{};
      param.sched_priority = new_priority;
      int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
-@@ -849,6 +865,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -849,6 +902,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
            break;
        }
      }
@@ -7453,7 +7658,7 @@ index 9ac8d15..794fac9 100644
    }
  
    void QueueUserCallback(std::function<void()> callback) {
-@@ -925,7 +942,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -925,7 +979,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
      if (suspend_count_ == 0 && state_ == State::kSuspended) {
        state_ = State::kRunning;
        // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
@@ -7467,7 +7672,16 @@ index 9ac8d15..794fac9 100644
      }
      state_signal_.notify_all();
      return true;
-@@ -1000,12 +1023,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -978,7 +1038,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+       exit_code_ = exit_code;
+       signaled_ = true;
+-      cond_.notify_all();
++      NotifyAll();
+     }
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -1000,12 +1060,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
      state_signal_.wait(lock, [this] { return state_ != State::kUninitialized; });
    }
  
@@ -7491,7 +7705,7 @@ index 9ac8d15..794fac9 100644
    }
  
    void* native_handle() const override { return reinterpret_cast<void*>(thread_); }
-@@ -1018,9 +1051,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1018,9 +1088,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
        pthread_join(thread_, nullptr);
      }
  #if defined(__APPLE__)
@@ -7504,7 +7718,7 @@ index 9ac8d15..794fac9 100644
      }
  #else
      sem_destroy(&suspend_sem_);
-@@ -1032,8 +1065,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1032,8 +1102,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
    State state_;             // Protected by state_mutex_
    uint32_t suspend_count_;  // Protected by state_mutex_
  #if defined(__APPLE__)
@@ -7514,7 +7728,7 @@ index 9ac8d15..794fac9 100644
  #else
    sem_t suspend_sem_;
    sem_t* suspend_sem_ptr() { return &suspend_sem_; }
-@@ -1365,8 +1397,13 @@ class PosixThread : public PosixConditionHandle<Thread> {
+@@ -1365,8 +1434,13 @@ class PosixThread : public PosixConditionHandle<Thread> {
    void set_name(std::string name) override {
      handle_.WaitStarted();
      Thread::set_name(name);
@@ -7530,6 +7744,15 @@ index 9ac8d15..794fac9 100644
      }
      handle_.set_name(name);
    }
+@@ -1448,7 +1522,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+     std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
+     thread->handle_.exit_code_ = 0;
+     thread->handle_.signaled_ = true;
+-    thread->handle_.cond_.notify_all();
++    thread->handle_.NotifyAll();
+   }
+ 
+   current_thread_ = nullptr;
 diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
 index 896dfec..9eeea15 100644
 --- a/src/core/threading_win.cpp
@@ -18166,7 +18389,7 @@ index 2d13ac8..5264a99 100644
  
  bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index 77bce25..a77935c 100644
+index 77bce25..49843b4 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -13,6 +13,10 @@
@@ -18254,7 +18477,7 @@ index 77bce25..a77935c 100644
    func(*ctx, base);
  
    exit_code = static_cast<int>(ctx->r3.u32);
-@@ -894,11 +926,18 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
+@@ -894,12 +926,25 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
      pcr.prcb_data.current_cpu = cpu_index;
    }
  
@@ -18271,11 +18494,19 @@ index 77bce25..a77935c 100644
        thread_->set_affinity_mask(uint64_t(1) << cpu_index);
      }
 -  } else {
+-    REXSYS_WARN("Too few processor cores - scheduling will be wonky");
 +  } else if (rex::thread::logical_processor_count() < 6) {
-     REXSYS_WARN("Too few processor cores - scheduling will be wonky");
++    // Called on every guest CPU switch (~per frame); warn once instead of
++    // flooding the log (costly on SD-card systems like the Raspberry Pi).
++    static std::atomic<bool> warned{false};
++    if (!warned.exchange(true, std::memory_order_relaxed)) {
++      REXSYS_WARN("Too few processor cores ({} < 6) - scheduling will be wonky",
++                  rex::thread::logical_processor_count());
++    }
    }
  }
-@@ -972,15 +1011,27 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+ 
+@@ -972,15 +1017,27 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
  
  X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
    auto guest_thread = guest_object<X_KTHREAD>();
@@ -18305,7 +18536,7 @@ index 77bce25..a77935c 100644
      return X_STATUS_SUCCESS;
    }
    return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
-@@ -999,22 +1050,29 @@ uint32_t XThread::SelfSuspend() {
+@@ -999,22 +1056,29 @@ uint32_t XThread::SelfSuspend() {
  
  X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval) {
    int64_t timeout_ticks = interval;
@@ -18342,7 +18573,7 @@ index 77bce25..a77935c 100644
      CheckTitleTermination();
      switch (result) {
        default:
-@@ -1024,12 +1082,14 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
+@@ -1024,12 +1088,14 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
          return X_STATUS_USER_APC;
      }
    } else {
@@ -18358,7 +18589,7 @@ index 77bce25..a77935c 100644
      } else {
        rex::thread::Sleep(std::chrono::milliseconds(timeout_ms));
      }
-@@ -1443,8 +1503,16 @@ XHostThread::XHostThread(KernelState* kernel_state, uint32_t stack_size, uint32_
+@@ -1443,8 +1509,16 @@ XHostThread::XHostThread(KernelState* kernel_state, uint32_t stack_size, uint32_
  }
  
  void XHostThread::Execute() {
