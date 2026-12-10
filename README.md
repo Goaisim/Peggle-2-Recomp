@@ -40,11 +40,12 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
 1. Native Renderer
 2. All Platforms
 3. Simplified and Stylized Menus
-4. Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])
+4. ~~Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])~~ DONE
 5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
 6. Custom Levels (with an external level creator)
-7. Browser Support???
-8. Android Tv Support???
+7. Add DLC from Xbox One/PS4 Version
+8. Browser Support???
+9. Android Tv Support???
 
 ### ALSO
 Make sure to report all bugs that you find in issues. i have tested the game on my iPhone 16 Pro, my Powerspec g910, my asus rog strix g 16, my friends legion go original, and a school provided windows laptop with minimal specs. all perform well as of now, and small graphical glitches appear on the iOS version. also make sure to give recommendations. im also making a blitz the league II recomp, and am willing to do more recomps, just not more then two actively maintained at once. so once i flesh out both peggle 2 and blitzII, i will work on another game, which might be the ps3 game PAIN. Thank you for viewing!
