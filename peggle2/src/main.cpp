@@ -5659,6 +5659,9 @@ static std::thread g_cadence_reporter([] {
     fflush(stdout);
   }
 });
+// The reporter loops forever and is never joined; detach it so static
+// destruction at exit does not hit std::thread::~thread() -> std::terminate().
+static const bool g_cadence_reporter_detached = (g_cadence_reporter.detach(), true);
 
 // ---------------------------------------------------------------------------
 // XAudio2 Chamberlin SVF Biquad Stability Hook (0x82332838)
