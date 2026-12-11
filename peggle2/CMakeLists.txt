@@ -264,6 +264,21 @@ else()
     endif()
 endif()
 
+# Linux: rex_engine_monitor.cpp references RexGpu_* exports from the GPU plugin
+# directly on non-Windows platforms (Windows resolves them via GetProcAddress),
+# so link the plugin shared library explicitly. The SDK also dlopen()s the
+# plugin from the executable's directory, so ship the SDK .so files beside it.
+if(UNIX AND NOT APPLE)
+    if(TARGET rex::gpu-xenos)
+        target_link_libraries(peggle2 PRIVATE rex::gpu-xenos)
+    elseif(TARGET rexgpu-xenos)
+        target_link_libraries(peggle2 PRIVATE rexgpu-xenos)
+    endif()
+    set_target_properties(peggle2 PROPERTIES
+        BUILD_RPATH "\$ORIGIN/lib;\$ORIGIN"
+        INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN")
+endif()
+
 target_include_directories(peggle2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 execute_process(
     COMMAND "${CMAKE_COMMAND}"
