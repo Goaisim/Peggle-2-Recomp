@@ -36,14 +36,14 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
    - **Files app**: Copy your extracted files, `.iso`, or XBLA container into `Files -> On My iPhone -> Peggle 2 -> game`.
 3. Use the vertical right pillarbox column for touch **FIRE (A)**, **B**, **Start**, **HUD**, and **F1 Menu** (touch-friendly Settings + **Change Game Source** anytime).
 
-### ROADMAP (In Order):
-1. Native Renderer
+### ROADMAP:
+1. Native Renderer (possibly done this weekend/ seeing great progress)
 2. All Platforms
-3. Simplified and Stylized Menus
+3. Simplified and Stylized Menus (Planned for this weekend)
 4. ~~Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])~~ DONE
 5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
 6. Custom Levels (with an external level creator)
-7. Add DLC from Xbox One/PS4 Version
+7. ~~Add DLC from Xbox One/PS4 Version~~ DONE (Simplifying Process Tommorow and Uploading)
 8. Browser Support???
 9. Android Tv Support???
 
@@ -54,3 +54,4 @@ Make sure to report all bugs that you find in issues. i have tested the game on 
 
 - Built on [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and the [Xenia](https://xenia.jp) project by Ben Vanik & contributors.
 - Released under the [MIT License](LICENSE).
+- PS4 DLC and Texture Implementation from ChanseyIsTheBest Peggle2-nx Port
