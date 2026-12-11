@@ -38,7 +38,7 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
 
 ### ROADMAP:
 1. Native Renderer (possibly done this weekend/ seeing great progress)
-2. All Platforms
+2. All Platforms (Linux early thanks to [Danrarbc](https://github.com/Danrarbc) 
 3. Simplified and Stylized Menus (Planned for this weekend)
 4. ~~Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])~~ DONE
 5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
