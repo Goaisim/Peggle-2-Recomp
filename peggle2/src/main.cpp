@@ -41,6 +41,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <dbghelp.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
@@ -51,6 +52,10 @@
 #include <cstdlib>
 #include <ctime>
 #include <unistd.h>
+#if !REX_PLATFORM_IOS
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
@@ -63,10 +68,13 @@
 #endif
 
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/host_texture_override.h>
 #include <rex/runtime.h>
 
 #include "peggle2_app.h"
 #include "cheats.h"
+#include "hd_texture_pack.h"
+#include "magical_masters.h"
 #include "rex_engine_monitor.h"
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
@@ -326,17 +334,165 @@ static std::atomic<int> g_opt_edram_mode{kEdramAuto};  // Auto (RTV/FBO on iGPU)
 static std::atomic<int> g_opt_graphics_api{kApiD3D12}; // D3D12 / Vulkan (Restart Required)
 static std::atomic<int> g_opt_fsr_sharp{kDefaultFsrSharpIdx}; // 0.20 stops default
 #endif
+static std::atomic<int> g_opt_art_pack{0};           // 0 = PS4 1080p HD, 1 = Xbox 360 Original
+static std::atomic<int> g_opt_magical_masters{0};    // 0 = Auto (ON), 1 = OFF (Vanilla 360)
+static std::atomic<bool> g_mm_overlay_found{false};
+// Game source resolved in OnConfigurePaths (runs before OnPreSetup; g_active_game_source is set later).
+static std::filesystem::path g_configured_game_root;
+static std::filesystem::path g_active_game_source;
 
 static std::atomic<bool> g_menu_open{false};
 static std::atomic<bool> g_cheats_submenu_open{false};
 static std::atomic<int> g_selected_menu_item{0};
 static std::atomic<int> g_selected_cheat_item{0};
 #if REX_PLATFORM_IOS
-constexpr int kMenuItemCount = 15;
-#else
+constexpr int kMenuIdxArtPack = 15;
+constexpr int kMenuIdxMagicalMasters = 16;
 constexpr int kMenuItemCount = 17;
+#else
+constexpr int kMenuIdxArtPack = 17;
+constexpr int kMenuIdxMagicalMasters = 18;
+constexpr int kMenuItemCount = 19;
 #endif
-constexpr int kMainMenuRowCount = kMenuItemCount + 1;  // +1 for "Cheats (Beta) >"
+constexpr int kMenuIdxInstallMm = kMenuItemCount;
+constexpr int kMenuIdxCheats = kMenuItemCount + 1;
+constexpr int kMainMenuRowCount = kMenuItemCount + 2;  // +1 Installer, +1 "Cheats (Beta) >"
+static std::mutex g_mm_status_mutex;
+static std::string g_mm_installer_status;
+static std::filesystem::path GetExeDirectory();
+static std::filesystem::path GetRecompLauncherDataDir();
+
+static void SetMmInstallerStatus(const std::string& msg) {
+  std::lock_guard<std::mutex> lock(g_mm_status_mutex);
+  g_mm_installer_status = msg;
+}
+
+static std::string GetMmInstallerStatus() {
+  std::lock_guard<std::mutex> lock(g_mm_status_mutex);
+  return g_mm_installer_status;
+}
+
+static void LaunchMagicalMastersInstaller() {
+#if REX_PLATFORM_IOS
+  g_menu_open.store(false, std::memory_order_relaxed);
+  rex_ios_present_magical_masters_importer([](bool imported, const std::string& msg) {
+    SetMmInstallerStatus(imported ? msg : "");
+  });
+#else
+  std::filesystem::path x360_src = !g_active_game_source.empty()
+      ? g_active_game_source
+      : g_configured_game_root;
+  std::error_code ec;
+  std::filesystem::path out_dir;
+  if (!x360_src.empty()) {
+    out_dir = std::filesystem::is_directory(x360_src, ec) ? x360_src : x360_src.parent_path();
+  }
+
+  std::vector<std::filesystem::path> search_dirs;
+  auto push_parents = [&](std::filesystem::path base) {
+    for (int depth = 0; depth < 6 && !base.empty(); ++depth) {
+      search_dirs.push_back(base);
+      auto parent = base.parent_path();
+      if (parent == base) break;
+      base = parent;
+    }
+  };
+  push_parents(GetExeDirectory());
+  push_parents(std::filesystem::current_path(ec));
+  if (auto rl = GetRecompLauncherDataDir(); !rl.empty()) search_dirs.push_back(rl);
+
+  auto find_rel = [&](const std::filesystem::path& rel) -> std::filesystem::path {
+    for (const auto& dir : search_dirs) {
+      std::filesystem::path cand = dir / rel;
+      if (std::filesystem::is_regular_file(cand, ec)) {
+        return std::filesystem::weakly_canonical(cand, ec);
+      }
+    }
+    return {};
+  };
+
+  const std::filesystem::path gui_py =
+      find_rel(std::filesystem::path("tools") / "magical_masters" / "installer_gui.py");
+#ifdef _WIN32
+  const std::filesystem::path launcher = find_rel("Install_Magical_Masters.bat");
+  std::wstring params;
+  if (!x360_src.empty()) {
+    params += L"--x360 \"" + x360_src.wstring() + L"\"";
+  }
+  if (!out_dir.empty()) {
+    if (!params.empty()) params += L" ";
+    params += L"--out \"" + out_dir.wstring() + L"\"";
+  }
+  if (!launcher.empty()) {
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", launcher.c_str(),
+                                  params.empty() ? nullptr : params.c_str(),
+                                  launcher.parent_path().c_str(), SW_SHOWNORMAL);
+    SetMmInstallerStatus(reinterpret_cast<intptr_t>(res) > 32
+                             ? "Opened Magical Masters Installer"
+                             : "Failed to launch Install_Magical_Masters.bat");
+  } else if (!gui_py.empty()) {
+    std::wstring py_args = L"\"" + gui_py.wstring() + L"\"" +
+                           (params.empty() ? L"" : (L" " + params));
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", L"python", py_args.c_str(),
+                                  gui_py.parent_path().c_str(), SW_SHOWNORMAL);
+    SetMmInstallerStatus(reinterpret_cast<intptr_t>(res) > 32
+                             ? "Opened Magical Masters Installer"
+                             : "Python 3 not found for installer_gui.py");
+  } else {
+    SetMmInstallerStatus("Missing Install_Magical_Masters.bat / tools/magical_masters");
+  }
+#elif defined(__linux__)
+  const std::filesystem::path launcher = find_rel("Install_Magical_Masters.sh");
+  const std::string sh_str = launcher.string();
+  const std::string py_str = gui_py.string();
+  const std::string x360_str = x360_src.string();
+  const std::string out_str = out_dir.string();
+  const std::string fallback_dir = (!launcher.empty() ? launcher.parent_path() : GetExeDirectory()).string();
+  if (sh_str.empty() && py_str.empty()) {
+    SetMmInstallerStatus("Missing Install_Magical_Masters.sh / tools/magical_masters");
+    return;
+  }
+  pid_t pid = fork();
+  if (pid == 0) {
+    setsid();
+    pid_t grand = fork();
+    if (grand == 0) {
+      std::vector<const char*> argv;
+      if (!sh_str.empty()) {
+        argv.push_back("/bin/sh");
+        argv.push_back(sh_str.c_str());
+      } else {
+        argv.push_back("python3");
+        argv.push_back(py_str.c_str());
+      }
+      if (!x360_str.empty()) {
+        argv.push_back("--x360");
+        argv.push_back(x360_str.c_str());
+      }
+      if (!out_str.empty()) {
+        argv.push_back("--out");
+        argv.push_back(out_str.c_str());
+      }
+      argv.push_back(nullptr);
+      execvp(argv[0], const_cast<char* const*>(argv.data()));
+      execlp("xdg-open", "xdg-open", fallback_dir.c_str(), nullptr);
+      _exit(127);
+    }
+    _exit(0);
+  }
+  if (pid > 0) {
+    int st = 0;
+    (void)waitpid(pid, &st, 0);
+    SetMmInstallerStatus("Opened Magical Masters Installer");
+  } else {
+    SetMmInstallerStatus("Failed to fork installer process");
+  }
+#else
+  (void)gui_py;
+  SetMmInstallerStatus("Run Install_Magical_Masters script from the game folder");
+#endif
+#endif
+}
 constexpr int kCheatMenuItemCount = 6;  // 0..3 cheats, 4=Reset All, 5=Back
 
 // Corner touch strip (A / B / Start) + HUD toggle exclusion rect state shared with XInput hook.
@@ -400,6 +556,8 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
   { "graphics_api",  &g_opt_graphics_api,   kApiD3D12,             kApiCount },
   { "fsr_sharp",     &g_opt_fsr_sharp,      kDefaultFsrSharpIdx,   kFsrSharpCount },
 #endif
+  { "art_pack",        &g_opt_art_pack,        0,                    2 },
+  { "magical_masters", &g_opt_magical_masters, 0,                    2 },
 };
 
 static std::filesystem::path GetExeDirectory();
@@ -738,7 +896,13 @@ static void StepCheatItem(int index, int dir) {
 }
 
 static void StepSettingItem(int index, int dir) {
-  if (index == kMenuItemCount) {
+  if (index == kMenuIdxInstallMm) {
+    if (dir > 0) {
+      LaunchMagicalMastersInstaller();
+    }
+    return;
+  }
+  if (index == kMenuIdxCheats) {
     if (dir > 0) {
       g_selected_cheat_item.store(0, std::memory_order_relaxed);
       g_cheats_submenu_open.store(true, std::memory_order_relaxed);
@@ -768,6 +932,8 @@ static void StepSettingItem(int index, int dir) {
   } else if (index == 16) {
     ApplyFsrSharpnessSetting(next, true);
 #endif
+  } else if (index == kMenuIdxArtPack) {
+    peggle2::hd::GetHdTexturePack().SetEnabled(next == 0);
   }
   SaveUserSettings();
 }
@@ -812,6 +978,7 @@ static void ResetUserSettings() {
   ApplyFsrSharpnessSetting(kDefaultFsrSharpIdx, true);
   ApplyTexFilterSetting(kDefaultTexFilter, true);
 #endif
+  peggle2::hd::GetHdTexturePack().SetEnabled(true);
   SaveUserSettings();
 }
 
@@ -3337,7 +3504,6 @@ struct LocateGameState {
 
 static LocateGameState g_locate_state;
 static std::string g_cli_positional_game;
-static std::filesystem::path g_active_game_source;
 
 static bool EqualsCaseInsensitive(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) return false;
@@ -5105,10 +5271,83 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       });
 #endif
 
+      // Art Pack: live toggle between PS4 1080p HD (when installed) and Xbox 360 Original
+      {
+        const int art_idx = g_opt_art_pack.load(std::memory_order_relaxed);
+        const bool hd_avail = peggle2::hd::GetHdTexturePack().IsAvailable();
+        const char* art_label = (art_idx == 0)
+            ? (hd_avail ? "PS4 1080p HD" : "PS4 1080p HD (Not Installed)")
+            : "Xbox 360 Original";
+        draw_option(kMenuIdxArtPack, "Art Pack:", art_label, [](int dir) {
+          (void)dir;
+          int cur = g_opt_art_pack.load(std::memory_order_relaxed);
+          int next = cur ? 0 : 1;
+          g_opt_art_pack.store(next, std::memory_order_relaxed);
+          peggle2::hd::GetHdTexturePack().SetEnabled(next == 0);
+        });
+      }
+
+      // Magical Masters VFS Overlay: Auto (ON) vs OFF (Vanilla 360), requires restart on change
+      {
+        const int mm_idx = g_opt_magical_masters.load(std::memory_order_relaxed);
+        const bool mm_found = g_mm_overlay_found.load(std::memory_order_relaxed);
+        const bool mm_running = peggle2::mm::IsModConfigured();
+        const bool mm_matches = (mm_idx == 0) == mm_running;
+        const char* mm_label = "OFF (Vanilla 360)";
+        if (!mm_found) {
+          mm_label = (mm_idx == 0) ? "Auto (Not Installed)" : "OFF (Not Installed)";
+        } else if (mm_matches) {
+          mm_label = (mm_idx == 0) ? "Auto (ON)" : "OFF (Vanilla 360)";
+        } else {
+          mm_label = (mm_idx == 0) ? "Auto (ON - Restart Req.)" : "OFF (Vanilla - Restart Req.)";
+        }
+        draw_option(kMenuIdxMagicalMasters, "Magical Masters:", mm_label, [](int dir) {
+          (void)dir;
+          int cur = g_opt_magical_masters.load(std::memory_order_relaxed);
+          g_opt_magical_masters.store(cur ? 0 : 1, std::memory_order_relaxed);
+        });
+      }
+
+      // Installer / Import Action: launch fPKG GUI on desktop or Document Picker on iOS
+      {
+        const bool is_selected =
+            (g_selected_menu_item.load(std::memory_order_relaxed) == kMenuIdxInstallMm);
+#if REX_PLATFORM_IOS
+        const char* action_title = "Import Magical Masters Pack...";
+        const char* btn_text = "Import >##mm_setup";
+#else
+        const char* action_title = "Install / Setup Magical Masters...";
+        const char* btn_text = "Setup >##mm_setup";
+#endif
+        if (is_selected) {
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f));
+        } else {
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.90f, 1.0f, 1.0f));
+        }
+        char row_id[64];
+        snprintf(row_id, sizeof(row_id), "%s %-28s##row%d",
+                 is_selected ? ">>" : "  ", action_title, kMenuIdxInstallMm);
+        if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
+                              ImVec2(label_col_w, row_h))) {
+          g_selected_menu_item.store(kMenuIdxInstallMm, std::memory_order_relaxed);
+          StepSettingItem(kMenuIdxInstallMm, 1);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(btn_text, ImVec2(val_col_w + step_btn_w * 2.0f + 16.0f, row_h))) {
+          g_selected_menu_item.store(kMenuIdxInstallMm, std::memory_order_relaxed);
+          StepSettingItem(kMenuIdxInstallMm, 1);
+        }
+        ImGui::PopStyleColor();
+        const std::string setup_status = GetMmInstallerStatus();
+        if (!setup_status.empty()) {
+          ImGui::TextColored(ImVec4(0.65f, 0.92f, 0.75f, 1.0f), "    %s", setup_status.c_str());
+        }
+      }
+
       // Submenu link: Cheats (Beta) >
       {
         const bool is_selected =
-            (g_selected_menu_item.load(std::memory_order_relaxed) == kMenuItemCount);
+            (g_selected_menu_item.load(std::memory_order_relaxed) == kMenuIdxCheats);
         const bool cheats_on = peggle2::cheats::AnyCheatActive();
         if (is_selected) {
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f));
@@ -5119,16 +5358,16 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         }
         char row_id[64];
         snprintf(row_id, sizeof(row_id), "%s %-20s##row%d",
-                 is_selected ? ">>" : "  ", "Cheats (Beta) >", kMenuItemCount);
+                 is_selected ? ">>" : "  ", "Cheats (Beta) >", kMenuIdxCheats);
         if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
                               ImVec2(label_col_w, row_h))) {
-          g_selected_menu_item.store(kMenuItemCount, std::memory_order_relaxed);
-          StepSettingItem(kMenuItemCount, 1);
+          g_selected_menu_item.store(kMenuIdxCheats, std::memory_order_relaxed);
+          StepSettingItem(kMenuIdxCheats, 1);
         }
         ImGui::SameLine();
         if (ImGui::Button("Open >##cheats_open", ImVec2(val_col_w + step_btn_w * 2.0f + 16.0f, row_h))) {
-          g_selected_menu_item.store(kMenuItemCount, std::memory_order_relaxed);
-          StepSettingItem(kMenuItemCount, 1);
+          g_selected_menu_item.store(kMenuIdxCheats, std::memory_order_relaxed);
+          StepSettingItem(kMenuIdxCheats, 1);
         }
         ImGui::PopStyleColor();
       }
@@ -5327,6 +5566,74 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 
 void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
   rex_monitor::Init();
+
+  // Discover non-destructive Magical Masters overlay & 1080p HD art pack directories.
+  std::vector<std::filesystem::path> asset_roots;
+  auto push_root = [&](const std::filesystem::path& p) {
+    if (p.empty()) return;
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    if (ec || norm.empty()) norm = p;
+    for (const auto& existing : asset_roots) {
+      if (existing == norm) return;
+    }
+    asset_roots.push_back(std::move(norm));
+  };
+  std::filesystem::path game_src = g_active_game_source;
+  if (game_src.empty()) game_src = g_configured_game_root;
+  if (!game_src.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(game_src, ec)) {
+      push_root(game_src);
+      push_root(game_src.parent_path());
+    } else {
+      push_root(game_src.parent_path());
+      push_root(game_src.parent_path().parent_path());
+    }
+  }
+#if REX_PLATFORM_IOS
+  if (auto docs_str = rex_ios_get_documents_dir(); !docs_str.empty()) {
+    std::filesystem::path docs(docs_str);
+    push_root(docs / "game");
+    push_root(docs);
+  }
+  if (auto bundle_str = rex_ios_get_bundle_resource_dir(); !bundle_str.empty()) {
+    std::filesystem::path b(bundle_str);
+    push_root(b / "assets");
+    push_root(b);
+  }
+#else
+  push_root(GetRecompLauncherDataDir());
+  {
+    const auto exe_dir = GetExeDirectory();
+    push_root(exe_dir);
+    push_root(exe_dir.parent_path());
+  }
+  push_root(std::filesystem::current_path());
+#endif
+
+  std::filesystem::path mm_overlay_dir;
+  for (const auto& root : asset_roots) {
+    std::error_code ec;
+    const auto cand = root / "mods" / "magical_masters";
+    if (std::filesystem::is_regular_file(cand / "main.rsb", ec)) {
+      mm_overlay_dir = cand;
+      break;
+    }
+  }
+  const bool mm_found = !mm_overlay_dir.empty();
+  g_mm_overlay_found.store(mm_found, std::memory_order_relaxed);
+  const bool enable_overlay = mm_found && (g_opt_magical_masters.load(std::memory_order_relaxed) == 0);
+  config.overlay_data_root = enable_overlay ? mm_overlay_dir : std::filesystem::path{};
+  config.enable_overlay = enable_overlay;
+  peggle2::mm::SetModConfigured(enable_overlay);
+
+  auto& hd_pack = peggle2::hd::GetHdTexturePack();
+  hd_pack.SetSearchPaths(std::move(asset_roots));
+  hd_pack.SetEnabled(g_opt_art_pack.load(std::memory_order_relaxed) == 0);
+  hd_pack.EnsureLoaded();
+  rex::graphics::SetHostTextureOverrideProvider(&hd_pack);
+
 #if REX_PLATFORM_IOS
   config.gpu_plugin.clear();
   config.graphics = rex_ios_create_graphics_system();
@@ -5351,6 +5658,8 @@ void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
 bool Peggle2App::OnWindowCloseRequested() {
   StopInputReplay();
   StopInputRecording();
+  rex::graphics::SetHostTextureOverrideProvider(nullptr);
+  peggle2::hd::GetHdTexturePack().Shutdown();
   rex_monitor::Shutdown();
   return true;
 }
@@ -5358,6 +5667,8 @@ bool Peggle2App::OnWindowCloseRequested() {
 void Peggle2App::OnShutdown() {
   StopInputReplay();
   StopInputRecording();
+  rex::graphics::SetHostTextureOverrideProvider(nullptr);
+  peggle2::hd::GetHdTexturePack().Shutdown();
   rex_monitor::Shutdown();
 }
 
@@ -5627,6 +5938,10 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
     g_opt_fsr_sharp.store(FsrSharpnessIndexFromReduction(sr), std::memory_order_relaxed);
   }
   ApplyTexFilterSetting(g_opt_tex.load(std::memory_order_relaxed), false);
+  // Desktop Extreme Fever dips slightly over 16ms on the guest thread; default frameskip off.
+  if (!rex::cvar::HasNonDefaultValue("adaptive_frameskip")) {
+    rex::cvar::SetFlagByName("adaptive_frameskip", "false");
+  }
 #endif
   if (HasCmdFlag("--test_cheats") || IsEnvFlagEnabled("PEGGLE_TEST_CHEATS")) {
     peggle2::cheats::ArmAutomatedTestSuite();
@@ -5671,6 +5986,7 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   rex_ios_set_target_fps(startup_hz);
 #endif
   paths.game_data_root = ResolveGameDataFolder(paths.game_data_root);
+  g_configured_game_root = paths.game_data_root;
 }
 
 std::optional<rex::PathConfig> Peggle2App::OnFinalizePaths(const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) {

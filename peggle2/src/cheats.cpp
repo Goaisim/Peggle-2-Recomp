@@ -1,5 +1,6 @@
 #include "cheats.h"
 #include "rex_engine_monitor.h"
+#include "magical_masters.h"
 
 #include "generated/default/peggle2_init.h"
 
@@ -49,6 +50,11 @@ inline bool IsValidHeapPtr(uint32_t ea) {
 inline bool IsValidCodePtr(uint32_t ea) {
   return (ea - uint32_t(REX_CODE_BASE)) < uint32_t(REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE) &&
          (ea & 0x3u) == 0u;
+}
+
+inline bool IsValidVtablePtr(uint32_t ea) {
+  return IsValidCodePtr(ea) || IsValidHeapPtr(ea) ||
+         (ea >= uint32_t(REX_IMAGE_BASE) && ea < uint32_t(REX_CODE_BASE) && (ea & 0x3u) == 0u);
 }
 
 inline int64_t NowSteadyMs() {
@@ -233,6 +239,14 @@ void EnsureMasterPowerReady(uint32_t gr, uint32_t board, const PPCContext& calle
   if (REX_LOAD_U8(mp + 4) == 0) return;
 
   int32_t per_green = static_cast<int32_t>(REX_LOAD_U32(mp + 44));
+  uint32_t mp_vt = REX_LOAD_U32(mp + 0);
+  int32_t mp_state = static_cast<int32_t>(REX_LOAD_U32(mp + 16));
+  const bool is_windy = (per_green < 0) || peggle2::mm::IsPurplePegsVtable(mp_vt);
+  // Windy's PurplePegs stays in state 2 (active) with mTurns == -1 across the level.
+  if (is_windy && mp_state == 2) {
+    return;
+  }
+
   int32_t min_turns = (per_green > 0) ? per_green : 1;
   int32_t cur_turns = static_cast<int32_t>(REX_LOAD_U32(mp + 40));
   if (cur_turns < min_turns) {
@@ -247,16 +261,13 @@ void EnsureMasterPowerReady(uint32_t gr, uint32_t board, const PPCContext& calle
     REX_STORE_U32(hud + 168, static_cast<uint32_t>(cur_turns));
   }
 
-  int32_t mp_state = static_cast<int32_t>(REX_LOAD_U32(mp + 16));
-  uint32_t mp_vt = REX_LOAD_U32(mp + 0);
-
   if (allow_activate && mp_state != 3) {
     PPCContext sub_ctx = caller_ctx;
     sub_ctx.r1.u32 = caller_ctx.r1.u32 - 256u;
     sub_ctx.r3.u64 = mp;
     __imp__sub_822B8190(sub_ctx, base);
 
-    if (IsValidCodePtr(mp_vt)) {
+    if (IsValidVtablePtr(mp_vt)) {
       uint32_t slot160 = REX_LOAD_U32(mp_vt + 160);
       if (IsValidCodePtr(slot160) && slot160 != kNoopVtableFn) {
         CallIndirectGuest1(caller_ctx, base, slot160, mp);
@@ -270,7 +281,7 @@ void EnsureMasterPowerReady(uint32_t gr, uint32_t board, const PPCContext& calle
   }
 
   // Bjorn's UberGuide stores flag *(gun + 1543); ensure every aim turn gets the guide if cleared.
-  if (game_state == 1 && mp_state == 3 && IsValidCodePtr(mp_vt)) {
+  if (game_state == 1 && mp_state == 3 && IsValidVtablePtr(mp_vt)) {
     uint32_t slot160 = REX_LOAD_U32(mp_vt + 160);
     if (slot160 == 0x821B4570u && IsValidHeapPtr(board)) {
       uint32_t gun = REX_LOAD_U32(board + 204);
@@ -720,7 +731,9 @@ void TickAutomatedTestSuite(uint64_t now_ms) {
         FinishAutoTest("FAILED: Lost gameplay during PreFireChecks", 1);
       }
       if (snap.has_master_power && snap.master_power_enabled != 0) {
-        if (snap.master_power_state != 3 || snap.master_power_turns < 1) {
+        const bool windy_active =
+            peggle2::mm::IsPurplePegsVtable(snap.master_power_vtable) && snap.master_power_state == 2;
+        if (!windy_active && (snap.master_power_state != 3 || snap.master_power_turns < 1)) {
           FinishAutoTest("FAILED: All Power-Up Balls did not activate MasterPower on Shot 1", 1);
         }
         printf("[TEST-CHEATS] All Power-Up Balls Shot-1 arm PASS (state=%d turns=%d vt=0x%08X)\n",
@@ -764,7 +777,9 @@ void TickAutomatedTestSuite(uint64_t now_ms) {
         if (snap.balls_remaining < g_auto_test.baseline_balls) {
           FinishAutoTest("FAILED: Infinite Balls dropped after turn completed", 1);
         }
-        if (snap.has_master_power && snap.master_power_enabled != 0 &&
+        const bool windy_active_2 =
+            peggle2::mm::IsPurplePegsVtable(snap.master_power_vtable) && snap.master_power_state == 2;
+        if (snap.has_master_power && snap.master_power_enabled != 0 && !windy_active_2 &&
             (snap.master_power_state != 3 || snap.master_power_turns < 1)) {
           FinishAutoTest("FAILED: All Power-Up Balls did not re-arm on Shot 2", 1);
         }

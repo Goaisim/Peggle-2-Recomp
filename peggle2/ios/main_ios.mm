@@ -981,12 +981,16 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
 enum class PegglePickerMode : int {
   kFolder = 0,
   kFile = 1,
+  kMmFolder = 2,
+  kMmFiles = 3,
 };
 
 @interface PeggleGamePickerCoordinator : NSObject <UIDocumentPickerDelegate>
 + (instancetype)shared;
 - (void)presentWithAllowCancel:(BOOL)allowCancel
                       callback:(std::function<void(const std::string&)>)callback;
+- (void)presentMagicalMastersImporter:
+    (std::function<void(bool, const std::string&)>)callback;
 @end
 
 @implementation PeggleGamePickerCoordinator {
@@ -994,6 +998,7 @@ enum class PegglePickerMode : int {
   BOOL _allowCancel;
   PegglePickerMode _mode;
   std::function<void(const std::string&)> _callback;
+  std::function<void(bool, const std::string&)> _mmCallback;
 }
 
 + (instancetype)shared {
@@ -1024,6 +1029,7 @@ enum class PegglePickerMode : int {
                       callback:(std::function<void(const std::string&)>)callback {
   _allowCancel = allowCancel;
   _callback = std::move(callback);
+  _mmCallback = nullptr;
   UIViewController* vc = g_root_vc;
   if (!vc || !vc.view) return;
 
@@ -1158,8 +1164,114 @@ enum class PegglePickerMode : int {
   [self openFilePicker];
 }
 
+- (void)onTapMmFolder {
+  _mode = PegglePickerMode::kMmFolder;
+  UIDocumentPickerViewController* picker =
+      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeFolder ]];
+  picker.delegate = self;
+  picker.allowsMultipleSelection = NO;
+  picker.modalPresentationStyle = UIModalPresentationFormSheet;
+  [self presentOnTopWhenReady:picker];
+}
+
+- (void)onTapMmFiles {
+  _mode = PegglePickerMode::kMmFiles;
+  UIDocumentPickerViewController* picker =
+      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeItem ]];
+  picker.delegate = self;
+  picker.allowsMultipleSelection = YES;
+  picker.modalPresentationStyle = UIModalPresentationFormSheet;
+  [self presentOnTopWhenReady:picker];
+}
+
+- (void)presentMagicalMastersImporter:
+    (std::function<void(bool, const std::string&)>)callback {
+  _allowCancel = YES;
+  _callback = nullptr;
+  _mmCallback = std::move(callback);
+  UIViewController* vc = g_root_vc;
+  if (!vc || !vc.view) return;
+
+  if (_overlayView) {
+    [_overlayView removeFromSuperview];
+    _overlayView = nil;
+  }
+
+  UIView* overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
+  overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  overlay.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.94];
+  overlay.userInteractionEnabled = YES;
+
+  UIView* card = [[UIView alloc] init];
+  card.translatesAutoresizingMaskIntoConstraints = NO;
+  card.backgroundColor = [UIColor colorWithRed:0.09 green:0.12 blue:0.20 alpha:1.0];
+  card.layer.cornerRadius = 16.0;
+  card.layer.borderWidth = 1.0;
+  card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+  [overlay addSubview:card];
+
+  UILabel* title = [[UILabel alloc] init];
+  title.text = @"Import Magical Masters Pack";
+  title.font = [UIFont boldSystemFontOfSize:20.0];
+  title.textColor = [UIColor whiteColor];
+  title.textAlignment = NSTextAlignmentCenter;
+
+  UILabel* subtitle = [[UILabel alloc] init];
+  subtitle.text =
+      @"Select your pre-built Magical Masters output folder (containing mods/ and/or hd_textures/) "
+      @"or select main.rsb / peggle2_hd.pack files directly to import into Documents/game.";
+  subtitle.font = [UIFont systemFontOfSize:13.0];
+  subtitle.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+  subtitle.textAlignment = NSTextAlignmentCenter;
+  subtitle.numberOfLines = 0;
+
+  auto make_btn = ^UIButton*(NSString* label, UIColor* bg, SEL action) {
+    UIButton* btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:label forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+    btn.backgroundColor = bg;
+    btn.layer.cornerRadius = 10.0;
+    [btn.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+  };
+
+  UIButton* folderBtn = make_btn(@"Select Pack Folder",
+                                 [UIColor colorWithRed:0.14 green:0.46 blue:0.88 alpha:1.0],
+                                 @selector(onTapMmFolder));
+  UIButton* fileBtn = make_btn(@"Select Pack Files (.rsb / .pack)",
+                               [UIColor colorWithRed:0.18 green:0.32 blue:0.50 alpha:1.0],
+                               @selector(onTapMmFiles));
+  UIButton* cancelBtn = make_btn(@"Cancel", [UIColor colorWithWhite:0.22 alpha:1.0],
+                                 @selector(onTapCancel));
+
+  UIStackView* stack = [[UIStackView alloc]
+      initWithArrangedSubviews:@[ title, subtitle, folderBtn, fileBtn, cancelBtn ]];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 12.0;
+  [card addSubview:stack];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [card.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+    [card.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor],
+    [card.widthAnchor constraintLessThanOrEqualToConstant:420.0],
+    [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.leadingAnchor constant:24.0],
+    [card.trailingAnchor constraintLessThanOrEqualToAnchor:overlay.trailingAnchor constant:-24.0],
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:20.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
+  ]];
+
+  [vc.view addSubview:overlay];
+  _overlayView = overlay;
+}
+
 - (void)onTapCancel {
   _callback = nullptr;
+  _mmCallback = nullptr;
   [self dismissOverlay];
 }
 
@@ -1226,9 +1338,126 @@ enum class PegglePickerMode : int {
   }
 }
 
+- (void)importMagicalMastersFromURLs:(NSArray<NSURL*>*)urls {
+  const std::string docs = rex_ios_get_documents_dir();
+  if (docs.empty()) {
+    [self showErrorAlertWithTitle:@"Storage Unavailable"
+                          message:@"Could not locate Documents directory."
+                offerFolderButton:NO];
+    return;
+  }
+  NSString* gameDir = [@(docs.c_str()) stringByAppendingPathComponent:@"game"];
+  NSString* modDestDir =
+      [[gameDir stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:@"magical_masters"];
+  NSString* hdDestDir = [gameDir stringByAppendingPathComponent:@"hd_textures"];
+  NSFileManager* fm = [NSFileManager defaultManager];
+
+  auto copy_file = ^BOOL(NSString* src, NSString* dstDir, NSString* dstName, NSError** errOut) {
+    if (![fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:errOut]) {
+      return NO;
+    }
+    NSString* dst = [dstDir stringByAppendingPathComponent:dstName];
+    [fm removeItemAtPath:dst error:nil];
+    return [fm copyItemAtPath:src toPath:dst error:errOut];
+  };
+
+  int importedMod = 0;
+  int importedHd = 0;
+  NSError* lastErr = nil;
+
+  for (NSURL* url in urls) {
+    const BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSString* path = url.path;
+    if (!path || path.length == 0) {
+      if (scoped) [url stopAccessingSecurityScopedResource];
+      continue;
+    }
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+      NSArray<NSString*>* modCands = @[
+        [[path stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:@"magical_masters"],
+        [path stringByAppendingPathComponent:@"magical_masters"],
+        path,
+      ];
+      for (NSString* dir in modCands) {
+        NSString* rsb = [dir stringByAppendingPathComponent:@"main.rsb"];
+        if ([fm fileExistsAtPath:rsb]) {
+          if (copy_file(rsb, modDestDir, @"main.rsb", &lastErr)) ++importedMod;
+          NSString* manifest = [dir stringByAppendingPathComponent:@"manifest.json"];
+          if ([fm fileExistsAtPath:manifest]) copy_file(manifest, modDestDir, @"manifest.json", nil);
+          break;
+        }
+      }
+      NSArray<NSString*>* hdCands = @[
+        [path stringByAppendingPathComponent:@"hd_textures"],
+        path,
+      ];
+      for (NSString* dir in hdCands) {
+        NSString* pack = [dir stringByAppendingPathComponent:@"peggle2_hd.pack"];
+        if ([fm fileExistsAtPath:pack]) {
+          if (copy_file(pack, hdDestDir, @"peggle2_hd.pack", &lastErr)) ++importedHd;
+          for (NSString* extra in @[ @"peggle2_hd.idx", @"peggle2_hd_index.json" ]) {
+            NSString* ep = [dir stringByAppendingPathComponent:extra];
+            if ([fm fileExistsAtPath:ep]) copy_file(ep, hdDestDir, extra, nil);
+          }
+          break;
+        }
+      }
+    } else {
+      NSString* lower = path.lastPathComponent.lowercaseString;
+      if ([lower isEqualToString:@"main.rsb"] || [lower isEqualToString:@"manifest.json"]) {
+        if (copy_file(path, modDestDir, lower, &lastErr) && [lower isEqualToString:@"main.rsb"]) {
+          ++importedMod;
+        }
+      } else if ([lower isEqualToString:@"peggle2_hd.pack"] ||
+                 [lower isEqualToString:@"peggle2_hd.idx"] ||
+                 [lower isEqualToString:@"peggle2_hd_index.json"]) {
+        if (copy_file(path, hdDestDir, lower, &lastErr) && [lower isEqualToString:@"peggle2_hd.pack"]) {
+          ++importedHd;
+        }
+      }
+    }
+    if (scoped) [url stopAccessingSecurityScopedResource];
+  }
+
+  if (importedMod == 0 && importedHd == 0) {
+    [self showErrorAlertWithTitle:@"No Pack Files Found"
+                          message:lastErr ? lastErr.localizedDescription
+                                          : @"Selected folder/files did not contain main.rsb (mods/magical_masters) or peggle2_hd.pack (hd_textures)."
+                offerFolderButton:NO];
+    return;
+  }
+
+  auto cb = std::move(_mmCallback);
+  _mmCallback = nullptr;
+  [self dismissOverlay];
+  std::string summary = "Imported to Documents/game";
+  if (cb) cb(true, summary);
+
+  dispatch_async(dispatch_get_main_queue(), ^{
+    UIAlertController* alert =
+        [UIAlertController alertControllerWithTitle:@"Magical Masters Imported"
+                                            message:@"Pack files copied to Files → Peggle 2 → game.\n\nReopen Peggle 2 to load newly imported mod/HD assets."
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Quit App Now"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction*) {
+                                              std::exit(0);
+                                            }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Continue Playing"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentOnTopWhenReady:alert];
+  });
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController*)controller
     didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
   (void)controller;
+  if (_mode == PegglePickerMode::kMmFolder || _mode == PegglePickerMode::kMmFiles) {
+    [self importMagicalMastersFromURLs:urls];
+    return;
+  }
   NSURL* url = urls.firstObject;
   if (!url) return;
 
@@ -1361,6 +1590,19 @@ void rex_ios_present_game_picker(bool allow_cancel,
                       callback:[shared_cb](const std::string& p) {
                         if (*shared_cb) (*shared_cb)(p);
                       }];
+  });
+}
+
+void rex_ios_present_magical_masters_importer(
+    std::function<void(bool imported, const std::string& message)> on_complete) {
+  g_picker_overlay_active.store(true, std::memory_order_release);
+  auto shared_cb =
+      std::make_shared<std::function<void(bool, const std::string&)>>(std::move(on_complete));
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[PeggleGamePickerCoordinator shared]
+        presentMagicalMastersImporter:[shared_cb](bool ok, const std::string& msg) {
+          if (*shared_cb) (*shared_cb)(ok, msg);
+        }];
   });
 }
 

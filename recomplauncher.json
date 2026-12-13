@@ -42,6 +42,7 @@
   ],
   "groups": [
     { "id": "Graphics" },
+    { "id": "Content" },
     { "id": "Controls" },
     { "id": "HUD" }
   ],
@@ -184,6 +185,28 @@
         { "label": "Hidden", "set": { "hud": "2" } }
       ],
       "defaults": { "hud": "0" }
+    },
+    {
+      "id": "art_pack",
+      "group": "Graphics",
+      "label": "Art Pack",
+      "help": "Switch live between PS4 1080p HD art (if installed under hd_textures/) and original Xbox 360 textures.",
+      "choices": [
+        { "label": "PS4 1080p HD", "set": { "art_pack": "0" } },
+        { "label": "Xbox 360 Original", "set": { "art_pack": "1" } }
+      ],
+      "defaults": { "art_pack": "0" }
+    },
+    {
+      "id": "magical_masters",
+      "group": "Content",
+      "label": "Magical Masters Mod",
+      "help": "Non-destructive VFS overlay for Windy, Jimmy Lightning, and 6 costumes per Master (if installed under mods/magical_masters/).",
+      "choices": [
+        { "label": "Auto (ON)", "set": { "magical_masters": "0" } },
+        { "label": "OFF (Vanilla 360)", "set": { "magical_masters": "1" } }
+      ],
+      "defaults": { "magical_masters": "0" }
     }
   ],
   "actions": [

@@ -18,6 +18,7 @@ ipa_stage/
 # Local SDK checkout & temp clones (CI clones & patches rexglue-sdk)
 sdk/
 temp_peggle2_mac/
+_ref_peggle2_nx/
 
 # Retail game files & asset formats (never commit retail game data)
 assets/
@@ -33,6 +34,13 @@ peggle2_assets.zip
 *.xma
 *.stfs
 *.xbla
+# Generated Magical Masters overlay / PS4 HD art pack & local texture dumps (retail-derived)
+mods/
+hd_textures/
+textures_dump/
+*.pack
+*.idx
+__pycache__/
 
 # Local captures, logs, media & root scratch scripts
 captures/

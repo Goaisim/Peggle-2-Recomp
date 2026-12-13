@@ -35,6 +35,8 @@ set(PEGGLE2_SOURCES
     src/main.cpp
     src/cheats.cpp
     src/rex_engine_monitor.cpp
+    src/magical_masters.cpp
+    src/hd_texture_pack.cpp
 )
 
 if(APPLE AND IOS)

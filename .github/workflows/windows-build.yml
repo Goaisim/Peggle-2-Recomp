@@ -16,6 +16,8 @@ on:
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
       - 'recomplauncher.json'
+      - 'Install_Magical_Masters.bat'
+      - 'tools/magical_masters/**'
       - '.github/workflows/windows-build.yml'
   pull_request:
     branches: [ main, master ]
@@ -30,6 +32,8 @@ on:
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
       - 'recomplauncher.json'
+      - 'Install_Magical_Masters.bat'
+      - 'tools/magical_masters/**'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
     inputs:
@@ -276,6 +280,10 @@ jobs:
 
           Copy-Item "peggle2\peggle2.toml" (Join-Path $stage "peggle2.toml")
           Copy-Item "recomplauncher.json" (Join-Path $stage "recomplauncher.json")
+          Copy-Item "Install_Magical_Masters.bat" (Join-Path $stage "Install_Magical_Masters.bat")
+          $mmStage = Join-Path $stage "tools\magical_masters"
+          New-Item -ItemType Directory -Force -Path $mmStage | Out-Null
+          Get-ChildItem "tools\magical_masters" -File | Where-Object { $_.Extension -in @('.py','.md','.txt','.json') } | Copy-Item -Destination $mmStage
 
           # Assert valid recomplauncher.json, zero recompdata/, zero retail files, and zero local paths.
           $null = (Get-Content (Join-Path $stage "recomplauncher.json") -Raw) | ConvertFrom-Json

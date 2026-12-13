@@ -202,6 +202,8 @@ void rex_ios_init_vfs_case_map_for_path(const std::string& game_source_path);
 std::string rex_ios_resolve_startup_game_source();
 void rex_ios_present_game_picker(bool allow_cancel,
                                  std::function<void(const std::string&)> on_selected);
+void rex_ios_present_magical_masters_importer(
+    std::function<void(bool imported, const std::string& message)> on_complete);
 bool rex_ios_is_game_picker_active();
 std::unique_ptr<rex::graphics::GraphicsSystem> rex_ios_create_graphics_system();
 std::unique_ptr<rex::audio::AudioSystem> rex_ios_create_audio_system(

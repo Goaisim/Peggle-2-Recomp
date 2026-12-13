@@ -1,4 +1,5 @@
 #include "rex_engine_monitor.h"
+#include "magical_masters.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1407,11 +1408,12 @@ void AppendDynamicAdventureBoxesLocked() {
     if (s_adv_world_idx == 0) s_adv_world_idx = 1;
   }
 
+  const int max_world_idx = peggle2::mm::IsModActive() ? 7 : 5;
   if (is_peggle_institute) {
     AppendCanonicalBoxesLocked(kAdventurePeggleInstituteBoxes,
                                std::size(kAdventurePeggleInstituteBoxes));
-  } else if (no_right_card || s_adv_world_idx >= 5) {
-    s_adv_world_idx = 5;
+  } else if (no_right_card || s_adv_world_idx >= max_world_idx) {
+    s_adv_world_idx = max_world_idx;
     AppendCanonicalBoxesLocked(kAdventureCelestialBoxes, std::size(kAdventureCelestialBoxes));
   } else {
     AppendCanonicalBoxesLocked(kAdventureBoxes, std::size(kAdventureBoxes));
@@ -1850,7 +1852,22 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
         AppendFooterBoxesLocked();
         break;
       case SCREEN_MP_LOCAL_DUEL:
-        AppendCanonicalBoxesLocked(kMpLocalDuelBoxes, std::size(kMpLocalDuelBoxes));
+        if (peggle2::mm::GetLobbyButtonCount() > 6) {
+          static constexpr CanonicalBoxSpec kMpLocalDuelPs4TopBoxes[] = {
+            {0.130f, 0.045f, 0.212f, 0.265f, 0, 0, kCandNavigable, "LOBBY_MASTER_0 (Bjorn)"},
+            {0.224f, 0.045f, 0.306f, 0.265f, 0, 1, kCandNavigable, "LOBBY_MASTER_1 (Jeffrey)"},
+            {0.318f, 0.045f, 0.400f, 0.265f, 0, 2, kCandNavigable, "LOBBY_MASTER_2 (Berg)"},
+            {0.412f, 0.045f, 0.494f, 0.265f, 0, 3, kCandNavigable, "LOBBY_MASTER_3 (Gnorman)"},
+            {0.506f, 0.045f, 0.588f, 0.265f, 0, 4, kCandNavigable, "LOBBY_MASTER_4 (Luna)"},
+            {0.600f, 0.045f, 0.682f, 0.265f, 0, 5, kCandNavigable, "LOBBY_MASTER_5 (Windy)"},
+            {0.694f, 0.045f, 0.776f, 0.265f, 0, 6, kCandNavigable, "LOBBY_MASTER_6 (Jimmy)"},
+            {0.788f, 0.045f, 0.870f, 0.265f, 0, 7, kCandNavigable, "LOBBY_MASTER_RANDOM (?)"},
+          };
+          AppendCanonicalBoxesLocked(kMpLocalDuelPs4TopBoxes, std::size(kMpLocalDuelPs4TopBoxes));
+          AppendCanonicalBoxesLocked(&kMpLocalDuelBoxes[6], std::size(kMpLocalDuelBoxes) - 6);
+        } else {
+          AppendCanonicalBoxesLocked(kMpLocalDuelBoxes, std::size(kMpLocalDuelBoxes));
+        }
         AppendFooterBoxesLocked(true);
         break;
       case SCREEN_LEVEL_SELECT: {
@@ -1862,6 +1879,13 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
       }
       case SCREEN_MASTER_SELECT:
         AppendCanonicalBoxesLocked(kMasterSelectBoxes, std::size(kMasterSelectBoxes));
+        if (peggle2::mm::IsModActive()) {
+          static constexpr CanonicalBoxSpec kExtraMasterBoxes[] = {
+            {0.462f, 0.600f, 0.552f, 0.790f, 1, 1, kCandNavigable, "MASTER_5 (Windy)"},
+            {0.686f, 0.600f, 0.776f, 0.790f, 1, 3, kCandNavigable, "MASTER_6 (Jimmy)"},
+          };
+          AppendCanonicalBoxesLocked(kExtraMasterBoxes, std::size(kExtraMasterBoxes));
+        }
         AppendFooterBoxesLocked(true);
         break;
       case SCREEN_HELP_OPTIONS:
@@ -2574,7 +2598,8 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
       g_last_carousel_scroll_dir = g_carousel_pending_dir;
       g_last_servo_dpad_ms = now_ms;
       g_carousel_next_scroll_ms = now_ms + 650;
-      s_adv_world_idx = std::clamp(s_adv_world_idx + int(g_carousel_pending_dir), 0, 5);
+      s_adv_world_idx = std::clamp(
+          s_adv_world_idx + int(g_carousel_pending_dir), 0, peggle2::mm::IsModActive() ? 7 : 5);
       g_sw_stepped_col = (g_carousel_pending_dir > 0) ? 0 : 1;
       g_sw_status.last_dpad_mask = dpad_bit;
       g_pending_click_until_ms = 0;
@@ -2602,7 +2627,8 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
           g_last_carousel_scroll_ms = now_ms;
           g_last_carousel_scroll_dir = dir;
           g_carousel_next_scroll_ms = now_ms + 650;
-          s_adv_world_idx = std::clamp(s_adv_world_idx + int(dir), 0, 5);
+          s_adv_world_idx =
+              std::clamp(s_adv_world_idx + int(dir), 0, peggle2::mm::IsModActive() ? 7 : 5);
           g_sw_stepped_col = (dir > 0) ? 0 : 1;
         }
         g_sw_status.last_dpad_mask = dpad_bit;
@@ -2720,12 +2746,22 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
     } else if (g_sw_status.screen_id == SCREEN_PAUSE_MENU) {
       axis = 2;  // Strictly vertical across PAUSE_RESUME..PAUSE_QUIT (rows 0..3)
     } else if (g_sw_status.screen_id == SCREEN_MASTER_SELECT) {
-      if (g_sw_status.hl_row == 1 && tgt.row == 0) {
-        axis = 2;  // Exit MASTER_RANDOM upward onto Row 0 (col 2)
-      } else if (g_sw_status.hl_row == 0 && tgt.row == 0) {
-        axis = 1;  // Strictly horizontal across MASTER_0..4
-      } else if (g_sw_status.hl_row == 0 && tgt.row == 1) {
-        axis = (g_sw_status.hl_col == 2) ? 2 : 1;  // Center on col 2 before DPAD_DOWN
+      if (peggle2::mm::IsModActive()) {
+        if (g_sw_status.hl_row == 1 && tgt.row == 0) {
+          axis = 2;
+        } else if (g_sw_status.hl_row == 0 && tgt.row == 1) {
+          axis = (g_sw_status.hl_col >= 1 && g_sw_status.hl_col <= 3) ? 2 : 1;
+        } else {
+          axis = 1;
+        }
+      } else {
+        if (g_sw_status.hl_row == 1 && tgt.row == 0) {
+          axis = 2;  // Exit MASTER_RANDOM upward onto Row 0 (col 2)
+        } else if (g_sw_status.hl_row == 0 && tgt.row == 0) {
+          axis = 1;  // Strictly horizontal across MASTER_0..4
+        } else if (g_sw_status.hl_row == 0 && tgt.row == 1) {
+          axis = (g_sw_status.hl_col == 2) ? 2 : 1;  // Center on col 2 before DPAD_DOWN
+        }
       }
     } else if (g_sw_status.screen_id == SCREEN_MP_LOCAL_DUEL) {
       axis = (g_sw_status.hl_row != tgt.row) ? 2 : 1;

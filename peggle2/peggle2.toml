@@ -5,6 +5,7 @@ occlusion_query_enable = false
 async_shader_compilation = true
 readback_memexport = false
 direct_host_resolve = false
+adaptive_frameskip = false
 render_target_path_d3d12 = ""
 render_target_path_vulkan = ""
 present_effect = "fsr"

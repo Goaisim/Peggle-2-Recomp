@@ -2,7 +2,7 @@
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2465-peggle-2/)
 
-Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12 / Vulkan)** and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance
+Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12 / Vulkan)**, **Linux (x64 / ARM64 Vulkan — early support thanks to [Danrarbc](https://github.com/Danrarbc))**, and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance
 
 > **No retail game files are included or distributed.** Both releases ship asset-free; you must supply your own legally dumped copy of *Peggle 2* (Xbox 360).
 
@@ -10,9 +10,10 @@ Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.
 
 Download the latest rolling prerelease packages (`latest-windows`, `latest-ios`) or versioned releases (`v*`) from the [Releases](../../releases) page:
 
-- **Windows (`Peggle2-Windows-x64.zip`)**: x64 D3D12 & Vulkan with AMD FSR 1.0 upscaling/sharpening, integrated-GPU RTV/FBO fastpath, 40/60/72/120/144/Uncapped FPS modes (`1.00x` guest physics speed), and bundled **`recomplauncher.json`** for [RecompLauncher](https://recomplauncher.com) (Level 2 SDK: automated game verification, in-launcher settings, cache clearing, and `RECOMPLAUNCHER_DATA` save/log isolation).
+- **Windows (`Peggle2-Windows-x64.zip`)**: x64 D3D12 & Vulkan with AMD FSR 1.0 upscaling/sharpening, integrated-GPU RTV/FBO fastpath, 40/60/72/120/144/Uncapped FPS modes (`1.00x` guest physics speed), bundled **`Install_Magical_Masters.bat`**, and **`recomplauncher.json`** for [RecompLauncher](https://recomplauncher.com) (Level 2 SDK: automated game verification, in-launcher settings, cache clearing, and `RECOMPLAUNCHER_DATA` save/log isolation).
+- **Linux (`UNIX AND NOT APPLE`)**: x64 / ARM64 Vulkan support with SDL3 window input tracking (`HostKeyTracker` mouse aiming, keyboard controls, F1 menu), shared-memory unlinking, and **`Install_Magical_Masters.sh`**.
 - **iOS (`Peggle2-iOS.ipa`)**: Unsigned ARM64 Metal build; sideload with AltStore / SideStore / Sideloadly preserving `extended-virtual-addressing` and `increased-memory-limit` entitlements.
-- Linux, Android, and macOS are coming soon (though i dont have a mac so i cant promise great performance without help in issues)
+- Android and macOS are coming soon (though i dont have a mac so i cant promise great performance without help in issues)
 
 ## Supplying Your Game Files
 
@@ -34,7 +35,16 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
 2. Provide game files using either option:
    - **Native in-app picker**: Tap **Select Game Folder** or **Select .ISO / .XEX File** on first launch (saved via security-scoped bookmark; iOS App Sandbox requires choosing the containing folder or a single `.iso`/STFS file rather than an isolated `Default.xex`).
    - **Files app**: Copy your extracted files, `.iso`, or XBLA container into `Files -> On My iPhone -> Peggle 2 -> game`.
-3. Use the vertical right pillarbox column for touch **FIRE (A)**, **B**, **Start**, **HUD**, and **F1 Menu** (touch-friendly Settings + **Change Game Source** anytime).
+3. Use the vertical right pillarbox column for touch **FIRE (A)**, **B**, **Start**, **HUD**, and **F1 Menu** (touch-friendly Settings, **Import Magical Masters Pack...**, and **Change Game Source** anytime).
+
+## Magical Masters DLC & PS4 1080p HD Pack (Optional One-Click Setup)
+Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adventure areas 7–8, ATRAC9 music/SFX, and **362 async-streamed 1080p HD atlases** (`mods/magical_masters/` + `hd_textures/peggle2_hd.pack`) using your own PS4 *CUSA00743* **fPKG** (`.pkg`) or extracted folder:
+- **Windows:** Double-click `Install_Magical_Masters.bat` or click **Install / Setup Magical Masters...** in the **F1** menu.
+- **Linux:** Run `./Install_Magical_Masters.sh` (requires `python3-tk`) or use **Install / Setup Magical Masters...** in the **F1** menu.
+- **iOS:** Build on Windows/Linux and transfer or pick your output folder via **F1 -> Import Magical Masters Pack...**.
+- **CLI:** `python tools/magical_masters/build.py --x360 ./game --ps4 <CUSA00743.pkg_or_dir> --out ./game`
+
+*(Direct `.pkg` extraction supports PS4 fake PKGs / fPKGs using only the public all-zero `00000000000000000000000000000000` passcode; zero Sony retail keys are shipped or used.)*
 
 ### ROADMAP:
 1. Native Renderer (possibly done this weekend/ seeing great progress)
@@ -55,4 +65,5 @@ Make sure to report all bugs that you find in issues. i have tested the game on 
 
 - Built on [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and the [Xenia](https://xenia.jp) project by Ben Vanik & contributors.
 - Released under the [MIT License](LICENSE).
-- PS4 DLC and Texture Implementation from ChanseyIsTheBest Peggle2-nx Port
+- PS4 DLC and Texture Implementation adapted from [ChanseyIsTheBest/peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx) (GPL-3.0).
+- Early Linux port, `HostKeyTracker` desktop input, shutdown cleanup, and POSIX synchronization fixes contributed by [Danrarbc](https://github.com/Danrarbc) (#4).

@@ -16,6 +16,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/host_texture_override.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -1439,6 +1440,7 @@ class MetalCommandProcessor final : public CommandProcessor {
         g_perf_tex_uploads.store(frame_tex_uploads_, std::memory_order_relaxed);
         frame_draws_ = 0;
         frame_tex_uploads_ = 0;
+        frame_hd_uploads_ = 0;
         if (commands_) {
           Submit(false);
         }
@@ -1602,6 +1604,7 @@ class MetalCommandProcessor final : public CommandProcessor {
                               std::memory_order_relaxed);
       frame_draws_ = 0;
       frame_tex_uploads_ = 0;
+      frame_hd_uploads_ = 0;
 
       if (fb && !bg_paused) {
         g_guest_frame_tex = fb;
@@ -1647,6 +1650,9 @@ class MetalCommandProcessor final : public CommandProcessor {
     MTLPixelFormat pf = MTLPixelFormatInvalid;
     int active_slot = 0;
     bool is_dynamic = false;
+    uint64_t hd_pack_key = 0;
+    bool is_hd_overridden = false;
+    bool hd_pending = false;
   };
   struct TargetEntry {
     id<MTLTexture> texture = nil;
@@ -2001,11 +2007,42 @@ class MetalCommandProcessor final : public CommandProcessor {
       return nil;
     }
 
+    // Art Pack toggled (PS4 1080p HD <-> Xbox 360 Original): force every cached texture to
+    // re-upload; ring slots keep in-flight textures alive so no GPU stall or mid-frame tear.
+    if (auto* hd = rex::graphics::GetHostTextureOverrideProvider()) {
+      const uint64_t hd_gen = hd->GetGeneration();
+      if (hd_gen != hd_seen_gen_) {
+        hd_seen_gen_ = hd_gen;
+        for (auto& kv : textures_) {
+          kv.second.data_hash = 0;
+          kv.second.sample_hash = ~0ull;
+          kv.second.checked_gen = 0;
+          kv.second.mutation_count = 0;
+          kv.second.hd_pending = false;
+        }
+      }
+    }
+
     const uint64_t key = XXH3_64bits(&fetch, sizeof(fetch));
     TexEntry& entry = textures_[key];
+    bool force_hd_upgrade = false;
+    if (entry.hd_pending && frame_hd_uploads_ < kMaxHdUploadsPerFrame) {
+      auto* hd = rex::graphics::GetHostTextureOverrideProvider();
+      if (!hd || !hd->IsEnabled()) {
+        entry.hd_pending = false;
+      } else {
+        rex::graphics::HostTextureOverrideInfo info{};
+        const auto st = hd->QueryKey(entry.hd_pack_key, entry.width, entry.height, info);
+        if (st == rex::graphics::HostTextureOverrideStatus::kMiss) {
+          entry.hd_pending = false;
+        } else if (st == rex::graphics::HostTextureOverrideStatus::kReady) {
+          force_hd_upgrade = true;
+        }
+      }
+    }
     id<MTLTexture> active_tex = entry.textures[entry.active_slot];
     // Same-frame fast hit for all textures (IssueCopy range eviction handles mid-frame updates).
-    if (active_tex && entry.checked_gen == generation_) {
+    if (!force_hd_upgrade && active_tex && entry.checked_gen == generation_) {
       entry.slot_used_gen[entry.active_slot] = generation_;
       return active_tex;
     }
@@ -2040,7 +2077,7 @@ class MetalCommandProcessor final : public CommandProcessor {
     const uint8_t* base = memory_->TranslatePhysical<const uint8_t*>(base_page << 12);
     const bool full_hash_every_frame = entry.is_dynamic || is_video_plane;
     const uint64_t sample_hash = full_hash_every_frame ? 0ull : SampleTexFingerprint(base, extent);
-    if (!full_hash_every_frame && active_tex && entry.phys_start == phys_off &&
+    if (!force_hd_upgrade && !full_hash_every_frame && active_tex && entry.phys_start == phys_off &&
         entry.phys_end == phys_off + extent && entry.width == width && entry.height == height &&
         extent > 16384u && sample_hash == entry.sample_hash && ((key + generation_) & 63u) != 0u) {
       entry.checked_gen = generation_;
@@ -2062,12 +2099,12 @@ class MetalCommandProcessor final : public CommandProcessor {
     entry.phys_start = phys_off;
     entry.phys_end = phys_off + extent;
     entry.sample_hash = sample_hash;
-    if (new_hash == entry.data_hash && active_tex) {
+    if (!force_hd_upgrade && new_hash == entry.data_hash && active_tex) {
       entry.slot_used_gen[entry.active_slot] = generation_;
       return active_tex;
     }
     const bool had_existing = (active_tex != nil);
-    if (had_existing) {
+    if (had_existing && !force_hd_upgrade) {
       ++entry.mutation_count;
       if (entry.mutation_count >= 2u) {
         entry.is_dynamic = true;
@@ -2250,6 +2287,56 @@ class MetalCommandProcessor final : public CommandProcessor {
       upload_row_bytes = width * 4;
     }
 
+    // PS4 1080p HD Art Pack: same candidate rules as the SDK TextureCache (linear BC3, no mips).
+    // shortcut: HD only on GPUs with BC support (no CPU decode of 1080p atlases), add RGBA
+    // fallback if pre-BC devices need it.
+    uint32_t tex_w = width, tex_h = height;
+    entry.is_hd_overridden = false;
+    entry.hd_pending = false;
+    if (bc_supported && pf != MTLPixelFormatInvalid &&
+        fetch.format == xenos::TextureFormat::k_DXT4_5 && !fetch.tiled &&
+        fetch.endianness == xenos::Endian::kNone && mip_max == 0 && ox == 0 && oy == 0 &&
+        width >= 64 && height >= 64) {
+      auto* hd = rex::graphics::GetHostTextureOverrideProvider();
+      if (hd && hd->IsEnabled()) {
+        rex::graphics::HostTextureOverrideRequest req;
+        req.width = width;
+        req.height = height;
+        req.row_pitch_bytes = layout.base.row_pitch_bytes;
+        req.format = uint32_t(fetch.format);
+        req.guest_data = src_bytes;
+        req.guest_data_bytes = extent;
+        rex::graphics::HostTextureOverrideInfo info;
+        const auto status = hd->Query(req, info);
+        if (status == rex::graphics::HostTextureOverrideStatus::kReady &&
+            info.raw_bytes != 0 && info.hd_width != 0 && info.hd_height != 0) {
+          if (frame_hd_uploads_ < kMaxHdUploadsPerFrame) {
+            tex_hd_blocks_.resize(info.raw_bytes);
+            if (hd->ReadDataByKey(info.pack_key, width, height, tex_hd_blocks_.data(),
+                                  tex_hd_blocks_.size())) {
+              upload_ptr = tex_hd_blocks_.data();
+              upload_row_bytes = ((info.hd_width + 3u) / 4u) * 16u;
+              tex_w = info.hd_width;
+              tex_h = info.hd_height;
+              entry.is_hd_overridden = true;
+              entry.hd_pack_key = info.pack_key;
+              ++frame_hd_uploads_;
+            } else {
+              entry.hd_pending = true;
+              entry.hd_pack_key = info.pack_key;
+            }
+          } else {
+            entry.hd_pending = true;
+            entry.hd_pack_key = info.pack_key;
+          }
+        } else if (status == rex::graphics::HostTextureOverrideStatus::kPending &&
+                   info.pack_key != 0) {
+          entry.hd_pending = true;
+          entry.hd_pack_key = info.pack_key;
+        }
+      }
+    }
+
     int target_slot = 0;
     if (entry.is_dynamic || is_video_plane || had_existing) {
       const int preferred = int(swap_index_ % kTexRingSlots);
@@ -2279,8 +2366,8 @@ class MetalCommandProcessor final : public CommandProcessor {
                              entry.height == height &&
                              entry.swizzle == fetch.swizzle &&
                              dst_tex.pixelFormat == pf &&
-                             dst_tex.width == width &&
-                             dst_tex.height == height &&
+                             dst_tex.width == tex_w &&
+                             dst_tex.height == tex_h &&
                              dst_tex.mipmapLevelCount == 1 &&
                              dst_tex.textureType == MTLTextureType2D &&
                              dst_tex.storageMode == MTLStorageModeShared;
@@ -2296,8 +2383,13 @@ class MetalCommandProcessor final : public CommandProcessor {
           entry.slot_used_gen[k] = 0;
         }
       }
+      if (dst_tex) {
+        // HD <-> original size change: retire the old slot texture after in-flight frames finish.
+        frame_overflow_textures_[ring_slot_].push_back(dst_tex);
+        dst_tex = nil;
+      }
       MTLTextureDescriptor* desc =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:width height:height mipmapped:NO];
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:tex_w height:tex_h mipmapped:NO];
       desc.usage = MTLTextureUsageShaderRead;
       desc.storageMode = MTLStorageModeShared;
       desc.swizzle = Swizzles(fetch.swizzle);
@@ -2309,10 +2401,14 @@ class MetalCommandProcessor final : public CommandProcessor {
     }
     if (!dst_tex || !upload_ptr || upload_row_bytes == 0) return nil;
     ++frame_tex_uploads_;
-    [dst_tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
+    [dst_tex replaceRegion:MTLRegionMake2D(0, 0, tex_w, tex_h)
                mipmapLevel:0
                  withBytes:upload_ptr
                bytesPerRow:upload_row_bytes];
+    if (!tex_hd_blocks_.empty() && upload_ptr == tex_hd_blocks_.data()) {
+      // HD atlases are uploaded once; free the up-to-36 MB staging copy right away (iPhone RAM).
+      std::vector<uint8_t>().swap(tex_hd_blocks_);
+    }
     entry.active_slot = target_slot;
     entry.slot_used_gen[target_slot] = generation_;
     return dst_tex;
@@ -2737,9 +2833,13 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   std::vector<uint8_t> tex_raw_staging_;
   std::vector<uint8_t> tex_upload_blocks_;
+  std::vector<uint8_t> tex_hd_blocks_;
+  uint64_t hd_seen_gen_ = 0;
   std::vector<uint8_t> tex_upload_rgba_;
   uint32_t frame_draws_ = 0;
   uint32_t frame_tex_uploads_ = 0;
+  uint32_t frame_hd_uploads_ = 0;
+  static constexpr uint32_t kMaxHdUploadsPerFrame = 3;
   uint64_t frame_enc_ns_ = 0;
 
   uint64_t generation_ = 1;
