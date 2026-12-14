@@ -47,13 +47,13 @@ Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adv
 *(Direct `.pkg` extraction supports PS4 fake PKGs / fPKGs using only the public all-zero `00000000000000000000000000000000` passcode; zero Sony retail keys are shipped or used.)*
 
 ### ROADMAP:
-1. Native Renderer (possibly done this weekend/ seeing great progress)
+1. Native Renderer
 2. All Platforms (Linux early thanks to [Danrarbc](https://github.com/Danrarbc) 
-3. Simplified and Stylized Menus (Planned for this weekend)
+3. Simplified and Stylized Menus
 4. ~~Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])~~ DONE
 5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
 6. Custom Levels (with an external level creator)
-7. ~~Add DLC from Xbox One/PS4 Version~~ DONE (Simplifying Process Tommorow and Uploading)
+7. ~~Add DLC from Xbox One/PS4 Version~~ DONE
 8. Browser Support???
 9. Android Tv Support???
 10. Crashing Achievement Bug Fix (planned for this weekend)
