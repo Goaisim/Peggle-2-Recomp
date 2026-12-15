@@ -39,8 +39,8 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
 
 ## Magical Masters DLC & PS4 1080p HD Pack (Optional One-Click Setup)
 Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adventure areas 7–8, ATRAC9 music/SFX, and **362 async-streamed 1080p HD atlases** (`mods/magical_masters/` + `hd_textures/peggle2_hd.pack`) using your own PS4 *CUSA00743* **fPKG** (`.pkg`) or extracted folder:
-- **Windows:** Double-click `Install_Magical_Masters.bat` or click **Install / Setup Magical Masters...** in the **F1** menu.
-- **Linux:** Run `./Install_Magical_Masters.sh` (requires `python3-tk`) or use **Install / Setup Magical Masters...** in the **F1** menu.
+- **Windows:** Double-click `Install_Magical_Masters.bat` or click **Install / Setup Magical Masters...** in the **F1** menu (zero prerequisites — auto-bootstraps an isolated portable Python 3.13 with `tkinter` + required packages, static `ffmpeg`, and `vgmstream-cli` into `tools\magical_masters\.portable\` or `%RECOMPLAUNCHER_DATA%\tools_portable\`).
+- **Linux:** Run `./Install_Magical_Masters.sh` or click **Install / Setup Magical Masters...** in the **F1** menu (zero prerequisites on `x86_64` / `aarch64` — auto-bootstraps standalone Python 3.13 + packages, static `ffmpeg`, and `vgmstream-cli` via `curl` + `tar`, with system `python3` fallback).
 - **iOS:** Build on Windows/Linux and transfer or pick your output folder via **F1 -> Import Magical Masters Pack...**.
 - **CLI:** `python tools/magical_masters/build.py --x360 ./game --ps4 <CUSA00743.pkg_or_dir> --out ./game`
 

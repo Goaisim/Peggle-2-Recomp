@@ -229,7 +229,9 @@ class InstallerApp:
                         missing.append('cryptography')
 
         ff_ok, ff_path = deps['ffmpeg']
-        vgm = shutil.which('vgmstream-cli')
+        vgm_ok, vgm = deps.get('vgmstream-cli', (False, None))
+        if not vgm_ok:
+            vgm = None
         ff_note = 'ffmpeg: OK' if ff_ok else 'ffmpeg: MISSING (install ffmpeg for PS4 ATRAC9 music/SFX)'
         if not ff_ok and vgm:
             ff_note += f' (vgmstream-cli found at {vgm})'

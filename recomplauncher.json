@@ -48,6 +48,17 @@
   ],
   "settings": [
     {
+      "id": "renderer",
+      "group": "Graphics",
+      "label": "Renderer Backend",
+      "help": "Native SDL_GPU renderer (faster & crisp scaling, press F5 in-game to toggle) or Emulated Xenos fallback.",
+      "choices": [
+        { "label": "Native (SDL_GPU)", "set": { "renderer": "0" } },
+        { "label": "Emulated Xenos (D3D12/Vulkan)", "set": { "renderer": "1" } }
+      ],
+      "defaults": { "renderer": "0" }
+    },
+    {
       "id": "graphics_api",
       "group": "Graphics",
       "label": "Graphics API",
@@ -94,7 +105,8 @@
         { "label": "1.0x (720p)", "set": { "res": "3" } },
         { "label": "1.5x (1080p)", "set": { "res": "4" } },
         { "label": "2.0x (1440p)", "set": { "res": "5" } },
-        { "label": "3.0x (4K)", "set": { "res": "6" } }
+        { "label": "3.0x (4K)", "set": { "res": "6" } },
+        { "label": "Window-Matched", "set": { "res": "7" } }
       ],
       "defaults": { "res": "3" }
     },

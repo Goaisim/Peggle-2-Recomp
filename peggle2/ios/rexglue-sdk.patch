@@ -472,6 +472,34 @@ index 0000000..80087c2
 +};
 +
 +}  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/devices/stfs_container_device.h b/include/rex/filesystem/devices/stfs_container_device.h
+index f33d46c..84fd7cf 100644
+--- a/include/rex/filesystem/devices/stfs_container_device.h
++++ b/include/rex/filesystem/devices/stfs_container_device.h
+@@ -15,6 +15,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ 
+@@ -49,6 +50,7 @@ class StfsContainerDevice : public Device {
+   uint32_t attributes() const override { return 0; }
+   uint32_t component_name_max_length() const override { return 40; }
+   const StfsHeader& header() const { return header_; }
++  std::mutex& files_mutex() { return files_mutex_; }
+ 
+   // Reads and validates the StfsHeader from an STFS package file without
+   // mounting the device. Returns nullptr if the file is missing, too small,
+@@ -125,6 +127,7 @@ class StfsContainerDevice : public Device {
+   std::string name_;
+   std::filesystem::path host_path_;
+ 
++  mutable std::mutex files_mutex_;
+   std::map<size_t, FILE*> files_;
+   size_t files_total_size_;
+ 
 diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
 index da8e432..f4828cf 100644
 --- a/include/rex/graphics/command_processor.h
@@ -9000,6 +9028,42 @@ index 0000000..61c5cc8
 +}
 +
 +}  // namespace rex::filesystem
+diff --git a/src/filesystem/devices/stfs_container_file.cpp b/src/filesystem/devices/stfs_container_file.cpp
+index 0dd13f3..1718f08 100644
+--- a/src/filesystem/devices/stfs_container_file.cpp
++++ b/src/filesystem/devices/stfs_container_file.cpp
+@@ -9,11 +9,13 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/filesystem/devices/stfs_container_device.h>
+ #include <rex/filesystem/devices/stfs_container_entry.h>
+ #include <rex/filesystem/devices/stfs_container_file.h>
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <mutex>
+ 
+ #include <rex/math.h>
+ 
+@@ -50,9 +52,14 @@ X_STATUS StfsContainerFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offs
+     size_t read_offset = (byte_offset > src_offset) ? byte_offset - src_offset : 0;
+     size_t read_length = std::min(record.length - read_offset, remaining_length);
+ 
+-    auto& file = entry_->files()->at(record.file);
+-    rex::filesystem::Seek(file, record.offset + read_offset, SEEK_SET);
+-    auto num_read = fread(p, 1, read_length, file);
++    auto* container_device = static_cast<StfsContainerDevice*>(entry_->device());
++    size_t num_read = 0;
++    {
++      std::unique_lock<std::mutex> lock(container_device->files_mutex());
++      auto& file = entry_->files()->at(record.file);
++      rex::filesystem::Seek(file, record.offset + read_offset, SEEK_SET);
++      num_read = fread(p, 1, read_length, file);
++    }
+ 
+     *out_bytes_read += num_read;
+     p += num_read;
 diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
 index a1b4dad..29e3467 100644
 --- a/src/filesystem/virtual_file_system.cpp
@@ -13663,10 +13727,10 @@ index 9ce3bb4..b92e567 100644
          }
        }
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..f408842 100644
+index 76f5600..68ba6cd 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
-@@ -10,7 +10,11 @@
+@@ -10,7 +10,12 @@
   */
  
  #include <algorithm>
@@ -13674,11 +13738,12 @@ index 76f5600..f408842 100644
  #include <cstdint>
 +#include <filesystem>
 +#include <fstream>
++#include <mutex>
 +#include <unordered_set>
  #include <utility>
  
  #include <rex/assert.h>
-@@ -25,6 +29,7 @@
+@@ -25,6 +30,7 @@
  #include <rex/graphics/xenos.h>
  #include <rex/logging.h>
  #include <rex/math.h>
@@ -13686,7 +13751,7 @@ index 76f5600..f408842 100644
  
  REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 24, "GPU",
                       "Texture cache memory limit for render-to-texture (MB)")
-@@ -49,7 +54,13 @@ REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
+@@ -49,7 +55,13 @@ REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
                      "Sample problematic 3D textures through 2D-compatible wrappers")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  
@@ -13701,7 +13766,7 @@ index 76f5600..f408842 100644
                       "Forces anisotropic filtering for eligible textures.\n"
                       "Higher values keep textures sharper at oblique angles, but increase texture "
                       "sampling cost.\n"
-@@ -254,6 +265,20 @@ void TextureCache::ClearCache() {
+@@ -254,6 +266,20 @@ void TextureCache::ClearCache() {
  }
  
  void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_index) {
@@ -13722,7 +13787,7 @@ index 76f5600..f408842 100644
    // If memory usage is too high, destroy unused textures.
    uint64_t current_time = rex::chrono::Clock::QueryHostUptimeMillis();
    // texture_cache_memory_limit_render_to_texture is assumed to be included in
-@@ -266,6 +291,12 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+@@ -266,6 +292,12 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
        REXCVAR_GET(texture_cache_memory_limit_soft) + limit_scaled_resolve_add_mb;
    uint32_t limit_hard_mb =
        REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
@@ -13735,7 +13800,7 @@ index 76f5600..f408842 100644
    uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
    bool destroyed_any = false;
    while (texture_used_first_ != nullptr) {
-@@ -301,6 +332,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+@@ -301,6 +333,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
      }
    }
    if (destroyed_any) {
@@ -13743,7 +13808,7 @@ index 76f5600..f408842 100644
      COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
    }
  }
-@@ -312,10 +344,14 @@ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
+@@ -312,10 +345,14 @@ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
  }
  
  void TextureCache::BeginFrame() {
@@ -13758,7 +13823,7 @@ index 76f5600..f408842 100644
  }
  
  void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
-@@ -326,6 +362,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
+@@ -326,6 +363,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
    length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
  
    if (IsDrawResolutionScaled()) {
@@ -13766,7 +13831,7 @@ index 76f5600..f408842 100644
      uint32_t page_first = start_unscaled >> 12;
      uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
      uint32_t block_first = page_first >> 5;
-@@ -371,6 +408,7 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+@@ -371,6 +409,7 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
                                        size_t& pending_range_count_out) {
    uint32_t outdated_mask = texture.outdated_mask();
    if (!outdated_mask) {
@@ -13774,7 +13839,7 @@ index 76f5600..f408842 100644
      return false;
    }
  
-@@ -445,6 +483,9 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+@@ -445,6 +484,9 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
    // regular texture or a vertex buffer, and thus the scaled resolve version is
    // not up to date anymore.
    texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
@@ -13784,7 +13849,7 @@ index 76f5600..f408842 100644
    texture.LogAction("Loaded");
  
    return true;
-@@ -454,22 +495,49 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+@@ -454,22 +496,49 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
    const auto& regs = register_file();
  
    if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
@@ -13842,7 +13907,7 @@ index 76f5600..f408842 100644
          return;
        }
      }
-@@ -479,9 +547,14 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+@@ -479,9 +548,14 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
      if (!PrepareTextureLoad(*texture, pending_load, pending_ranges, pending_range_count)) {
        return;
      }
@@ -13859,7 +13924,7 @@ index 76f5600..f408842 100644
      }
    };
    uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
-@@ -562,29 +635,24 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+@@ -562,29 +636,24 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
    }
  
    COUNT_profile_set("gpu/texture_cache/request_textures_pending_load_count",
@@ -13898,7 +13963,7 @@ index 76f5600..f408842 100644
        }
      }
    }
-@@ -662,6 +730,25 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
+@@ -662,6 +731,25 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
        std::memory_order_relaxed);
  }
  
@@ -13924,7 +13989,7 @@ index 76f5600..f408842 100644
  TextureCache::Texture::~Texture() {
    if (mips_watch_handle_) {
      texture_cache().shared_memory().UnwatchMemoryRange(mips_watch_handle_);
-@@ -670,18 +757,7 @@ TextureCache::Texture::~Texture() {
+@@ -670,18 +758,7 @@ TextureCache::Texture::~Texture() {
      texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
    }
  
@@ -13944,7 +14009,7 @@ index 76f5600..f408842 100644
  
    texture_cache_.UpdateTexturesTotalHostMemoryUsage(0, host_memory_usage_);
  }
-@@ -745,6 +821,7 @@ void TextureCache::Texture::WatchCallback(
+@@ -745,6 +822,7 @@ void TextureCache::Texture::WatchCallback(
      base_watch_handle_ = nullptr;
      outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
    }
@@ -13952,7 +14017,7 @@ index 76f5600..f408842 100644
  }
  
  void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock,
-@@ -756,12 +833,69 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
+@@ -756,12 +834,69 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
  }
  
  void TextureCache::DestroyAllTextures(bool from_destructor) {
@@ -14022,7 +14087,7 @@ index 76f5600..f408842 100644
    // Check if the texture is a scaled resolve texture.
    if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
      texture_util::TextureGuestLayout scaled_resolve_guest_layout = key.GetGuestLayout();
-@@ -861,7 +995,20 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+@@ -861,7 +996,20 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
    // previously 0, now not 0, to save memory - common case in streaming.
    auto found_texture_it = textures_.find(key);
    if (found_texture_it != textures_.end()) {
@@ -14044,7 +14109,7 @@ index 76f5600..f408842 100644
    }
  
    // Create the texture and add it to the map.
-@@ -875,6 +1022,11 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+@@ -875,6 +1023,11 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
      assert_true(new_texture->key() == key);
      texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
    }
@@ -14056,7 +14121,7 @@ index 76f5600..f408842 100644
    COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
    texture->LogAction("Created");
    return texture;
-@@ -899,6 +1051,197 @@ bool TextureCache::LoadTextureData(Texture& texture) {
+@@ -899,6 +1052,197 @@ bool TextureCache::LoadTextureData(Texture& texture) {
    return CommitPreparedTextureLoad(pending_load);
  }
  
@@ -14254,6 +14319,78 @@ index 76f5600..f408842 100644
  void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                                  TextureKey& key_out, uint8_t* swizzled_signs_out) {
    // Reset the key and the signedness.
+@@ -910,23 +1254,59 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
+   switch (fetch.type) {
+     case xenos::FetchConstantType::kTexture:
+       break;
+-    case xenos::FetchConstantType::kInvalidTexture:
++    case xenos::FetchConstantType::kInvalidTexture: {
+       if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
+         break;
+       }
+-      REXGPU_WARN(
+-          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+-          "has \"invalid\" type! This is incorrect behavior, but you can try "
+-          "bypassing this by launching Xenia with "
+-          "--gpu_allow_invalid_fetch_constants=true.",
+-          fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++      static std::mutex s_invalid_warn_mutex;
++      static std::unordered_set<uint64_t> s_invalid_warned;
++      uint64_t hash = 14695981039346656037ULL ^ 1ULL;
++      for (uint32_t d : {fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3,
++                         fetch.dword_4, fetch.dword_5}) {
++        hash ^= d;
++        hash *= 1099511628211ULL;
++      }
++      bool first_seen = false;
++      {
++        std::lock_guard<std::mutex> lock(s_invalid_warn_mutex);
++        if (s_invalid_warned.size() < 256) {
++          first_seen = s_invalid_warned.insert(hash).second;
++        }
++      }
++      if (first_seen) {
++        REXGPU_WARN(
++            "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
++            "has \"invalid\" type! (suppressing repeats)",
++            fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4,
++            fetch.dword_5);
++      }
+       return;
+-    default:
+-      REXGPU_WARN(
+-          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+-          "is completely invalid!",
+-          fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++    }
++    default: {
++      static std::mutex s_bad_warn_mutex;
++      static std::unordered_set<uint64_t> s_bad_warned;
++      uint64_t hash = 14695981039346656037ULL ^ 2ULL;
++      for (uint32_t d : {fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3,
++                         fetch.dword_4, fetch.dword_5}) {
++        hash ^= d;
++        hash *= 1099511628211ULL;
++      }
++      bool first_seen = false;
++      {
++        std::lock_guard<std::mutex> lock(s_bad_warn_mutex);
++        if (s_bad_warned.size() < 256) {
++          first_seen = s_bad_warned.insert(hash).second;
++        }
++      }
++      if (first_seen) {
++        REXGPU_WARN(
++            "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
++            "is completely invalid! (suppressing repeats)",
++            fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4,
++            fetch.dword_5);
++      }
+       return;
++    }
+   }
+ 
+   uint32_t width_minus_1, height_minus_1, depth_or_array_size_minus_1;
 diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
 index ec0df7c..e7e394f 100644
 --- a/src/graphics/shared_memory.cpp
@@ -18859,6 +18996,21 @@ index bd43109..29fc36b 100644
  
    PPCFunc* fn = GetFunction(address);
    if (!fn) {
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index 697399c..023ce49 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -242,7 +242,9 @@ util::XdbfGameData KernelState::title_xdbf() const {
+ }
+ 
+ util::XdbfGameData KernelState::module_xdbf(object_ref<UserModule> exec_module) const {
+-  assert_not_null(exec_module);
++  if (!exec_module) {
++    return util::XdbfGameData(nullptr, 0);
++  }
+ 
+   uint32_t resource_data = 0;
+   uint32_t resource_size = 0;
 diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
 index 2b93005..9195eaf 100644
 --- a/src/system/mmio_handler.cpp
@@ -19076,6 +19228,137 @@ index 46ab797..fdbbca7 100644
  }
  
  ThreadState* ThreadState::Get() {
+diff --git a/src/system/util/xdbf_utils.cpp b/src/system/util/xdbf_utils.cpp
+index 8250565..bfbca89 100644
+--- a/src/system/util/xdbf_utils.cpp
++++ b/src/system/util/xdbf_utils.cpp
+@@ -26,7 +26,7 @@ constexpr uint64_t kXdbfIdXach = 0x58414348;
+ 
+ XdbfWrapper::XdbfWrapper(const uint8_t* data, size_t data_size)
+     : data_(data), data_size_(data_size) {
+-  if (!data || data_size <= sizeof(XbdfHeader)) {
++  if (!data || data_size < sizeof(XbdfHeader)) {
+     data_ = nullptr;
+     return;
+   }
+@@ -40,19 +40,37 @@ XdbfWrapper::XdbfWrapper(const uint8_t* data, size_t data_size)
+     return;
+   }
+ 
++  const uint64_t entries_bytes = static_cast<uint64_t>(header_->entry_count) * sizeof(XbdfEntry);
++  const uint64_t files_bytes = static_cast<uint64_t>(header_->free_count) * sizeof(XbdfFileLoc);
++  if (header_->entry_used > header_->entry_count ||
++      entries_bytes > data_size_ - sizeof(XbdfHeader) ||
++      files_bytes > data_size_ - sizeof(XbdfHeader) - entries_bytes) {
++    data_ = nullptr;
++    return;
++  }
++
+   entries_ = reinterpret_cast<const XbdfEntry*>(ptr);
+-  ptr += sizeof(XbdfEntry) * header_->entry_count;
++  ptr += entries_bytes;
+ 
+   files_ = reinterpret_cast<const XbdfFileLoc*>(ptr);
+-  ptr += sizeof(XbdfFileLoc) * header_->free_count;
++  ptr += files_bytes;
+ 
+   content_offset_ = ptr;
+ }
+ 
+ XdbfBlock XdbfWrapper::GetEntry(XdbfSection section, uint64_t id) const {
++  if (!is_valid() || !header_ || !entries_ || !content_offset_) {
++    return {};
++  }
++  const size_t content_size = static_cast<size_t>((data_ + data_size_) - content_offset_);
+   for (uint32_t i = 0; i < header_->entry_used; ++i) {
+     auto& entry = entries_[i];
+     if (entry.section == static_cast<uint16_t>(section) && entry.id == id) {
++      const uint64_t end_offset =
++          static_cast<uint64_t>(entry.offset) + static_cast<uint64_t>(entry.size);
++      if (end_offset > content_size) {
++        return {};
++      }
+       XdbfBlock block;
+       block.buffer = content_offset_ + entry.offset;
+       block.size = entry.size;
+@@ -64,22 +82,31 @@ XdbfBlock XdbfWrapper::GetEntry(XdbfSection section, uint64_t id) const {
+ 
+ std::string XdbfWrapper::GetStringTableEntry(XLanguage language, uint16_t string_id) const {
+   auto language_block = GetEntry(XdbfSection::kStringTable, static_cast<uint64_t>(language));
+-  if (!language_block) {
++  if (!language_block || language_block.size < sizeof(XdbfSectionHeader)) {
+     return "";
+   }
+ 
+   auto xstr_head = reinterpret_cast<const XdbfSectionHeader*>(language_block.buffer);
+-  assert_true(xstr_head->magic == kXdbfSignatureXstr);
+-  assert_true(xstr_head->version == 1);
++  if (xstr_head->magic != kXdbfSignatureXstr || xstr_head->version != 1) {
++    return "";
++  }
+ 
+   const uint8_t* ptr = language_block.buffer + sizeof(XdbfSectionHeader);
++  const uint8_t* end = language_block.buffer + language_block.size;
+   for (uint16_t i = 0; i < xstr_head->count; ++i) {
++    if (static_cast<size_t>(end - ptr) < sizeof(XdbfStringTableEntry)) {
++      break;
++    }
+     auto entry = reinterpret_cast<const XdbfStringTableEntry*>(ptr);
+     ptr += sizeof(XdbfStringTableEntry);
++    const size_t str_len = entry->string_length;
++    if (str_len > static_cast<size_t>(end - ptr)) {
++      break;
++    }
+     if (entry->id == string_id) {
+-      return std::string(reinterpret_cast<const char*>(ptr), entry->string_length);
++      return std::string(reinterpret_cast<const char*>(ptr), str_len);
+     }
+-    ptr += entry->string_length;
++    ptr += str_len;
+   }
+   return "";
+ }
+@@ -88,16 +115,21 @@ std::vector<XdbfAchievementTableEntry> XdbfWrapper::GetAchievements() const {
+   std::vector<XdbfAchievementTableEntry> achievements;
+ 
+   auto achievement_table = GetEntry(XdbfSection::kMetadata, kXdbfIdXach);
+-  if (!achievement_table) {
++  if (!achievement_table || achievement_table.size < sizeof(XdbfSectionHeader)) {
+     return achievements;
+   }
+ 
+   auto xach_head = reinterpret_cast<const XdbfSectionHeader*>(achievement_table.buffer);
+-  assert_true(xach_head->magic == kXdbfSignatureXach);
+-  assert_true(xach_head->version == 1);
++  if (xach_head->magic != kXdbfSignatureXach || xach_head->version != 1) {
++    return achievements;
++  }
+ 
+   const uint8_t* ptr = achievement_table.buffer + sizeof(XdbfSectionHeader);
++  const uint8_t* end = achievement_table.buffer + achievement_table.size;
+   for (uint16_t i = 0; i < xach_head->count; ++i) {
++    if (static_cast<size_t>(end - ptr) < sizeof(XdbfAchievementTableEntry)) {
++      break;
++    }
+     auto entry = reinterpret_cast<const XdbfAchievementTableEntry*>(ptr);
+     ptr += sizeof(XdbfAchievementTableEntry);
+     achievements.push_back(*entry);
+@@ -117,11 +149,13 @@ XdbfBlock XdbfGameData::icon() const {
+ 
+ XLanguage XdbfGameData::default_language() const {
+   auto block = GetEntry(XdbfSection::kMetadata, kXdbfIdXstc);
+-  if (!block.buffer) {
++  if (!block.buffer || block.size < sizeof(XdbfXstc)) {
+     return XLanguage::kEnglish;
+   }
+   auto xstc = reinterpret_cast<const XdbfXstc*>(block.buffer);
+-  assert_true(xstc->magic == kXdbfSignatureXstc);
++  if (xstc->magic != kXdbfSignatureXstc) {
++    return XLanguage::kEnglish;
++  }
+   return static_cast<XLanguage>(static_cast<uint32_t>(xstc->default_language));
+ }
+ 
 diff --git a/src/system/xex_module.cpp b/src/system/xex_module.cpp
 index 0726516..76a87a4 100644
 --- a/src/system/xex_module.cpp
@@ -22607,7 +22890,7 @@ index 7360ed9..170b6bd 100644
  }  // namespace ui
  }  // namespace rex
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..0006d75 100644
+index b94fe9e..1e86df2 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -14,7 +14,9 @@
@@ -22666,6 +22949,24 @@ index b94fe9e..0006d75 100644
  namespace rex {
  
  // --- ReXApp ---
+@@ -62,7 +83,7 @@ ReXApp::ReXApp(ui::WindowedAppContext& ctx, std::string_view name, PPCImageInfo
+     : WindowedApp(ctx, name, usage), ppc_info_(ppc_info) {}
+ 
+ std::unique_ptr<ui::ImGuiDialog> ReXApp::CreateAchievementsOverlay() {
+-  if (!runtime_ || !runtime_->kernel_state() || !imgui_drawer_ || !immediate_drawer_) {
++  if (!runtime_ || !runtime_->kernel_state() || !imgui_drawer_) {
+     return nullptr;
+   }
+   return std::make_unique<ui::AchievementsOverlayDialog>(
+@@ -70,7 +91,7 @@ std::unique_ptr<ui::ImGuiDialog> ReXApp::CreateAchievementsOverlay() {
+ }
+ 
+ std::unique_ptr<ui::AchievementNotificationDialog> ReXApp::CreateAchievementNotificationDialog() {
+-  if (!imgui_drawer_ || !immediate_drawer_ || !runtime_) {
++  if (!imgui_drawer_ || !runtime_) {
+     return nullptr;
+   }
+   return std::make_unique<ui::AchievementToastDialog>(imgui_drawer_.get(), immediate_drawer_.get(),
 @@ -103,7 +124,11 @@ bool ReXApp::OnInitialize() {
  }
  

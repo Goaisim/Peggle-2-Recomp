@@ -2058,6 +2058,22 @@ constexpr uint32_t kFirstRow = 5;
 constexpr int32_t kPs4AltRowOrigin[2] = {565, 1163};
 constexpr int32_t kPs4AltRowStep[2] = {465, 0};
 
+struct RegGuard {
+  PPCContext& ctx;
+  PPCRegister saved[8];
+  uint64_t lr;
+  explicit RegGuard(PPCContext& c)
+      : ctx(c),
+        saved{c.r3, c.r4, c.r5, c.r6, c.r7, c.r8, c.r9, c.r10},
+        lr(c.lr) {}
+  ~RegGuard() {
+    PPCRegister* const dst[] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
+                                &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
+    for (int i = 0; i < 8; ++i) *dst[i] = saved[i];
+    ctx.lr = lr;
+  }
+};
+
 // Costume state machine helper for POPANIM_<group>_MASTER_SELECT_COSTUMES (6 costumes -> 30 states).
 bool SixCostumesReady(const Guest& g) {
   if (!g_mod_configured.load(std::memory_order_acquire) || !REXCVAR_GET(peggle2_dlc_master_select)) {
@@ -2065,6 +2081,8 @@ bool SixCostumesReady(const Guest& g) {
   }
   const int cached = g_six_costumes_detected.load(std::memory_order_acquire);
   if (cached >= 0) return cached == 1;
+  // Preserve incoming PPC argument/link registers across guest resource probing so callers can fall back cleanly.
+  RegGuard reg_guard(g.ctx);
   const bool six = HasResource(g, __imp__sub_82168D48, "POPANIM_MASTERS_WENDY_MASTER_SELECT_COSTUMES");
   if (six) {
     g_ps4_content_detected.store(true, std::memory_order_release);
@@ -2124,8 +2142,11 @@ uint32_t CountLobbyButtons(const Guest& g) {
 }
 
 uint32_t PlaceholderForButton(uint32_t button) {
+  if (!Guest::Plausible(g_lobby_layout)) return 0;
   if (button < kLobbyMasters) return g_lobby_layout + kLayoutMaster1 + 16u * button;
-  if (button < g_lobby_buttons) return g_lobby_extra + 16u * (button - kLobbyMasters);
+  if (button < g_lobby_buttons) {
+    return Guest::Plausible(g_lobby_extra) ? g_lobby_extra + 16u * (button - kLobbyMasters) : 0;
+  }
   return g_lobby_layout + kLayoutMaster1 + 16u * kLobbyMasters;
 }
 
@@ -2304,13 +2325,14 @@ REX_HOOK_RAW(sub_821F8AB0) {
 // 6. Master Select costume animation state setup (6 costumes in 32-bit state machine).
 REX_HOOK_RAW(sub_821F8390) {
   const Guest g{ctx, base};
+  const uint32_t owner = ctx.r3.u32;
+  const uint32_t button_idx = ctx.r4.u32;
+  const uint32_t arg_anim_id = ctx.r5.u32;
   if (!peggle2::mm::ui_ext::SixCostumesReady(g)) {
     __imp__sub_821F8390(ctx, base);
     return;
   }
-  const uint32_t owner = ctx.r3.u32;
-  const uint32_t arg_anim_id = ctx.r5.u32;
-  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {owner});
+  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {owner, button_idx});
   if (!popanim) return;
 
   const uint32_t machine = popanim + 480;
@@ -2370,12 +2392,14 @@ REX_HOOK_RAW(sub_821F8390) {
 // 7. Master Select costume picture disable (costumes 5 & 6 mapped into 32 states).
 REX_HOOK_RAW(sub_821F95A0) {
   const Guest g{ctx, base};
+  const uint32_t owner = ctx.r3.u32;
+  const uint32_t button_idx = ctx.r4.u32;
   const uint32_t costume = ctx.r5.u32;
   if (costume < 4 || !peggle2::mm::ui_ext::SixCostumesReady(g)) {
     __imp__sub_821F95A0(ctx, base);
     return;
   }
-  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {ctx.r3.u32});
+  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {owner, button_idx});
   if (!popanim) return;
   const uint32_t player = popanim + 528;
   const uint32_t idle_state = peggle2::mm::ui_ext::CostumeStateId(costume, false);
@@ -2389,12 +2413,13 @@ REX_HOOK_RAW(sub_821F95A0) {
 REX_HOOK_RAW(sub_821F9618) {
   const Guest g{ctx, base};
   const uint32_t self = ctx.r3.u32;
+  const uint32_t button_idx = ctx.r4.u32;
   const uint32_t costume = Guest::Plausible(self) ? g.u32(self + 632) : 0;
   if (costume < 4 || !peggle2::mm::ui_ext::SixCostumesReady(g)) {
     __imp__sub_821F9618(ctx, base);
     return;
   }
-  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {self});
+  const uint32_t popanim = g.Call(__imp__sub_821F8D78, {self, button_idx});
   if (!popanim) return;
   const uint32_t player = popanim + 528;
   const bool locked = (g.Call(__imp__sub_821F9498, {self}) & 0xFFu) != 0;
@@ -2416,9 +2441,8 @@ REX_HOOK_RAW(sub_82206AC0) {
   const uint32_t self = ctx.r3.u32;
   uint32_t prev_init = 0;
   if (active && Guest::Plausible(self)) {
+    peggle2::mm::ui_ext::RegGuard reg_guard(ctx);
     const Guest g{ctx, base};
-    const PPCRegister saved[] = {ctx.r3, ctx.r4, ctx.r5, ctx.r6, ctx.r7, ctx.r8, ctx.r9, ctx.r10};
-    const uint64_t lr = ctx.lr;
     uint32_t buttons = peggle2::mm::ui_ext::CountLobbyButtons(g);
     if (buttons > peggle2::mm::kLobbyMasters && !peggle2::mm::ui_ext::g_lobby_extra) {
       const uint32_t made = g.Call(__imp__sub_82369B48, {32});
@@ -2435,10 +2459,6 @@ REX_HOOK_RAW(sub_82206AC0) {
       prev_init = peggle2::mm::ui_ext::t_lobby_init_self;
       peggle2::mm::ui_ext::t_lobby_init_self = self;
     }
-    PPCRegister* const back[] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
-                                 &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-    for (int i = 0; i < 8; ++i) *back[i] = saved[i];
-    ctx.lr = lr;
   }
   __imp__sub_82206AC0(ctx, base);
   if (active) peggle2::mm::ui_ext::t_lobby_init_self = prev_init;
@@ -2449,9 +2469,8 @@ REX_HOOK_RAW(sub_82207C30) {
   if (peggle2::mm::ui_ext::t_lobby_init_self == self &&
       peggle2::mm::ui_ext::g_lobby_buttons > peggle2::mm::kLobbyMasters) {
     peggle2::mm::ui_ext::t_lobby_init_self = 0;
+    peggle2::mm::ui_ext::RegGuard reg_guard(ctx);
     const Guest g{ctx, base};
-    const PPCRegister saved[] = {ctx.r3, ctx.r4, ctx.r5, ctx.r6, ctx.r7, ctx.r8, ctx.r9, ctx.r10};
-    const uint64_t lr = ctx.lr;
 
     constexpr uint32_t kPanelNameAddr = uint32_t(int32_t(-2104492032) - 27896);
     const uint32_t panel = g.Call(__imp__sub_8225D5D0, {g.u32(self + 4), kPanelNameAddr});
@@ -2481,11 +2500,6 @@ REX_HOOK_RAW(sub_82207C30) {
         g.Virtual(elem, 24, {1});
       }
     }
-
-    PPCRegister* const back[] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
-                                 &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-    for (int i = 0; i < 8; ++i) *back[i] = saved[i];
-    ctx.lr = lr;
   }
   __imp__sub_82207C30(ctx, base);
 }
@@ -2496,18 +2510,21 @@ REX_HOOK_RAW(sub_82207658) {
   const bool expand = peggle2::mm::IsModConfigured() && REXCVAR_GET(peggle2_dlc_mp_masters) &&
                       peggle2::mm::ui_ext::g_lobby_buttons > peggle2::mm::kLobbyMasters &&
                       peggle2::mm::ui_ext::g_lobby_extra != 0;
+  bool layout_ready = false;
   if (expand && Guest::Plausible(self)) {
+    peggle2::mm::ui_ext::RegGuard reg_guard(ctx);
     const Guest g{ctx, base};
-    const PPCRegister saved[] = {ctx.r3, ctx.r4, ctx.r5, ctx.r6, ctx.r7, ctx.r8, ctx.r9, ctx.r10};
-    const uint64_t lr = ctx.lr;
     if (g.Call(__imp__sub_82163B08, {self + 32}) & 0xFFu) {
-      const uint32_t layout = g.Call(__imp__sub_8214F248, {self + 32});
+      const uint32_t mgr = g.Call(__imp__sub_82399DC0);
+      const uint32_t layout = Guest::Plausible(mgr) ? g.Call(__imp__sub_8214F248, {mgr, self + 32}) : 0;
       if (Guest::Plausible(layout)) {
         peggle2::mm::ui_ext::g_lobby_layout = layout;
+        layout_ready = true;
         for (uint32_t b = 0; b <= peggle2::mm::ui_ext::g_lobby_buttons; ++b) {
           int32_t x = 0, y = 0;
           peggle2::mm::ui_ext::LobbyRowPosition(b, x, y);
           const uint32_t ph = peggle2::mm::ui_ext::PlaceholderForButton(b);
+          if (!Guest::Plausible(ph)) continue;
           g.set32(ph, uint32_t(x));
           g.set32(ph + 4, uint32_t(y));
         }
@@ -2523,15 +2540,12 @@ REX_HOOK_RAW(sub_82207658) {
                 uint32_t(peggle2::mm::ui_ext::kPs4Options[1]));
       }
     }
-    PPCRegister* const back[] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
-                                 &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-    for (int i = 0; i < 8; ++i) *back[i] = saved[i];
-    ctx.lr = lr;
   }
 
   __imp__sub_82207658(ctx, base);
 
-  if (expand && Guest::Plausible(self)) {
+  if (layout_ready && Guest::Plausible(self)) {
+    peggle2::mm::ui_ext::RegGuard reg_guard(ctx);
     const Guest g{ctx, base};
     const uint32_t head = g.u32(self + 536);
     const uint32_t panel = g.u32(self + 32 + 8);
@@ -2543,6 +2557,7 @@ REX_HOOK_RAW(sub_82207658) {
       const uint32_t id = g.u32(node + 12);
       if (id >= peggle2::mm::kLobbyMasters && id < peggle2::mm::ui_ext::g_lobby_buttons) {
         const uint32_t ph = peggle2::mm::ui_ext::PlaceholderForButton(id);
+        if (!Guest::Plausible(ph)) continue;
         const uint32_t anchor = node + 16 + peggle2::mm::ui_ext::kButtonAnchor;
         ctx.r3.u64 = self + 40;
         ctx.r4.u64 = anchor;

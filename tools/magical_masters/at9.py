@@ -19,15 +19,39 @@ import tempfile
 GUID = bytes.fromhex('D242E147BA368D4D88FC61654F8C836C')
 
 
+def _portable_tool_candidates(subpath):
+    roots = []
+    rl = os.environ.get('RECOMPLAUNCHER_DATA', '').strip()
+    if rl:
+        roots.append(os.path.join(rl, 'tools_portable'))
+    roots.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.portable'))
+    return [os.path.join(r, *subpath) for r in roots]
+
+
 def find_ffmpeg(override=None):
     """Return path to a working ffmpeg executable, or None if not found."""
     candidates = [
         override,
         os.environ.get('FFMPEG'),
+        *_portable_tool_candidates(('ffmpeg', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')),
         shutil.which('ffmpeg'),
         r'C:\ffmpeg\ffmpeg.exe',
         '/usr/bin/ffmpeg',
         '/opt/homebrew/bin/ffmpeg',
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def find_vgmstream(override=None):
+    """Return path to vgmstream-cli executable, or None if not found."""
+    candidates = [
+        override,
+        os.environ.get('VGMSTREAM'),
+        *_portable_tool_candidates(('vgmstream', 'vgmstream-cli.exe' if os.name == 'nt' else 'vgmstream-cli')),
+        shutil.which('vgmstream-cli'),
     ]
     for cand in candidates:
         if cand and os.path.isfile(cand):

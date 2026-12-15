@@ -53,7 +53,7 @@ def _check_dependencies(ffmpeg_override=None):
             'OK via pycryptodome (cryptography recommended)' if has_aes else f'MISSING ({e}; required for direct fPKG extraction)',
         )
     ffmpeg_path = at9.find_ffmpeg(ffmpeg_override)
-    vgm_path = shutil.which('vgmstream-cli')
+    vgm_path = at9.find_vgmstream()
     mods['ffmpeg'] = (ffmpeg_path is not None, ffmpeg_path or 'MISSING (required for --content sound,music ATRAC9->PCM)')
     if vgm_path:
         mods['vgmstream-cli'] = (True, vgm_path)

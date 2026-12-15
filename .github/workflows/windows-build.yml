@@ -266,6 +266,10 @@ jobs:
 
           Copy-Item "build-win\peggle2.exe" $stage
           Get-ChildItem "build-win\*.dll" | Copy-Item -Destination $stage
+          if (Test-Path "build-win\shaders\compiled") {
+            New-Item -ItemType Directory -Force -Path (Join-Path $stage "shaders") | Out-Null
+            Copy-Item -Recurse "build-win\shaders\compiled" (Join-Path $stage "shaders\compiled")
+          }
 
           # Include standard VC++ x64 CRT DLLs if present so clean Windows installs launch out of the box.
           if ($env:VCToolsRedistDir) {
@@ -283,7 +287,7 @@ jobs:
           Copy-Item "Install_Magical_Masters.bat" (Join-Path $stage "Install_Magical_Masters.bat")
           $mmStage = Join-Path $stage "tools\magical_masters"
           New-Item -ItemType Directory -Force -Path $mmStage | Out-Null
-          Get-ChildItem "tools\magical_masters" -File | Where-Object { $_.Extension -in @('.py','.md','.txt','.json') } | Copy-Item -Destination $mmStage
+          Get-ChildItem "tools\magical_masters" -File | Where-Object { $_.Extension -in @('.py','.ps1','.md','.txt','.json') } | Copy-Item -Destination $mmStage
 
           # Assert valid recomplauncher.json, zero recompdata/, zero retail files, and zero local paths.
           $null = (Get-Content (Join-Path $stage "recomplauncher.json") -Raw) | ConvertFrom-Json

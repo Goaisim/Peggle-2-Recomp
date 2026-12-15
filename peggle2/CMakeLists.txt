@@ -167,12 +167,17 @@ if(APPLE AND IOS)
         XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
     )
 else()
+    set(PEGGLE2_DESKTOP_SOURCES
+        ${PEGGLE2_SOURCES}
+        src/native_renderer.cpp
+        src/native_d3d9_hooks.cpp
+    )
     if(WIN32)
         set_source_files_properties(resources/peggle2.rc PROPERTIES
             OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/peggle2.ico")
-        add_executable(peggle2 WIN32 ${PEGGLE2_SOURCES} resources/peggle2.rc)
+        add_executable(peggle2 WIN32 ${PEGGLE2_DESKTOP_SOURCES} resources/peggle2.rc)
     else()
-        add_executable(peggle2 ${PEGGLE2_SOURCES})
+        add_executable(peggle2 ${PEGGLE2_DESKTOP_SOURCES})
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../game/default.xex"
@@ -263,6 +268,14 @@ else()
                 VERBATIM
             )
         endif()
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled")
+        add_custom_command(TARGET peggle2 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled"
+                "$<TARGET_FILE_DIR:peggle2>/shaders/compiled"
+            VERBATIM
+        )
     endif()
 endif()
 

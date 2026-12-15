@@ -41,6 +41,8 @@ textures_dump/
 *.pack
 *.idx
 __pycache__/
+.portable/
+tools/magical_masters/.portable/
 
 # Local captures, logs, media & root scratch scripts
 captures/
