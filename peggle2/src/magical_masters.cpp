@@ -2338,9 +2338,11 @@ REX_HOOK_RAW(sub_821F8390) {
   const uint32_t machine = popanim + 480;
   const uint32_t state_map = machine + 16;
 
-  auto add_state = [&](peggle2::mm::Frame& frame, uint32_t id, std::string_view name,
+  auto add_state = [&](uint32_t id, std::string_view name,
                        uint32_t unk4, uint8_t f8, uint8_t f9) {
     if (id >= 32) return;
+    // Each key and guest string is copied into the map before this call returns.
+    peggle2::mm::Frame frame(g, 64);
     const uint32_t key_ptr = frame.Alloc(4);
     g.set32(key_ptr, id);
     const uint32_t node = g.Call(__imp__sub_8222B5D8, {state_map, key_ptr});
@@ -2354,27 +2356,26 @@ REX_HOOK_RAW(sub_821F8390) {
   };
 
   {
-    peggle2::mm::Frame frame(g, 512);
-    add_state(frame, 0, "stop", 0, 1, 0);
+    add_state(0, "stop", 0, 1, 0);
     uint32_t base_state = 2;
     for (uint32_t c = 1; c <= 6; ++c) {
       char buf[32];
       std::snprintf(buf, sizeof(buf), "%u_in", c);
-      add_state(frame, base_state - 1, buf, 1, 0, 1);
+      add_state(base_state - 1, buf, 1, 0, 1);
       std::snprintf(buf, sizeof(buf), "%u_idle", c);
-      add_state(frame, base_state, buf, 1, 1, 0);
+      add_state(base_state, buf, 1, 1, 0);
       std::snprintf(buf, sizeof(buf), "%u_out", c);
-      add_state(frame, base_state + 1, buf, 1, 0, 1);
+      add_state(base_state + 1, buf, 1, 0, 1);
       g.Call(__imp__sub_8222A818, {machine, 0, base_state, base_state - 1});
       g.Call(__imp__sub_8222A818, {machine, base_state, 0, base_state + 1});
 
       if (c <= 4) {
         std::snprintf(buf, sizeof(buf), "%u_locked_in", c);
-        add_state(frame, base_state + 2, buf, 2, 0, 1);
+        add_state(base_state + 2, buf, 2, 0, 1);
         std::snprintf(buf, sizeof(buf), "%u_locked_idle", c);
-        add_state(frame, base_state + 3, buf, 2, 1, 0);
+        add_state(base_state + 3, buf, 2, 1, 0);
         std::snprintf(buf, sizeof(buf), "%u_locked_out", c);
-        add_state(frame, base_state + 4, buf, 2, 0, 1);
+        add_state(base_state + 4, buf, 2, 0, 1);
         g.Call(__imp__sub_8222A818, {machine, 0, base_state + 3, base_state + 2});
         g.Call(__imp__sub_8222A818, {machine, base_state + 3, 0, base_state + 4});
       }

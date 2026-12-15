@@ -34,7 +34,7 @@ permissions:
 jobs:
   build-ios-ipa:
     name: Build Self-Contained Peggle2-iOS.ipa (ARM64)
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
