@@ -2,7 +2,7 @@
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2465-peggle-2/)
 
-Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12 / Vulkan)**, **Linux (x64 / ARM64 Vulkan — early support thanks to [Danrarbc](https://github.com/Danrarbc))**, and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance
+Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12 / Vulkan)**, **Linux (x64 / ARM64 Vulkan — early support thanks to [Danrarbc](https://github.com/Danrarbc))**, and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance and astra 6.3
 
 > **No retail game files are included or distributed.** Both releases ship asset-free; you must supply your own legally dumped copy of *Peggle 2* (Xbox 360).
 
@@ -47,7 +47,7 @@ Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adv
 *(Direct `.pkg` extraction supports PS4 fake PKGs / fPKGs using only the public all-zero `00000000000000000000000000000000` passcode; zero Sony retail keys are shipped or used.)*
 
 ### ROADMAP:
-1. Native Renderer (Tomorrow)
+1. ~~Native Renderer~~ DONE
 2. All Platforms (Linux early thanks to [Danrarbc](https://github.com/Danrarbc) 
 3. Simplified and Stylized Menus
 4. ~~Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])~~ DONE
@@ -56,7 +56,7 @@ Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adv
 7. ~~Add DLC from Xbox One/PS4 Version~~ DONE
 8. Browser Support???
 9. Android Tv Support???
-10. Crashing Achievement Bug Fix (Tomorrow)
+10. ~~Crashing Achievement Bug Fix~~ DONE???
 
 ### ALSO
 Make sure to report all bugs that you find in issues. i have tested the game on my iPhone 16 Pro, my Powerspec g910, my asus rog strix g 16, my friends legion go original, and a school provided windows laptop with minimal specs. all perform well as of now, and small graphical glitches appear on the iOS version. also make sure to give recommendations. im also making a blitz the league II recomp, and am willing to do more recomps, just not more then two actively maintained at once. so once i flesh out both peggle 2 and blitzII, i will work on another game, which might be the ps3 game PAIN. Thank you for viewing!
