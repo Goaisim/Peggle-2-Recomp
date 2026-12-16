@@ -2121,7 +2121,17 @@ void NativeRenderer::DrainCompletedSlot(AsyncFrameSlot& slot, bool wait) {
     {
       std::lock_guard<std::mutex> lock(latest_frame_mutex_);
       latest_rgba8_.resize(total_bytes);
-      std::memcpy(latest_rgba8_.data(), mapped, total_bytes);
+      // ImGui blends the preview with SRC_ALPHA. Guest destination alpha is
+      // scratch state for game draws, not coverage of the finished frame.
+      // Publish opaque RGBA like RCAS, leaving render targets untouched.
+      const auto* src = static_cast<const uint8_t*>(mapped);
+      auto* dst = latest_rgba8_.data();
+      for (size_t i = 0; i < total_bytes; i += 4) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = 255;
+      }
       latest_w_ = slot.width;
       latest_h_ = slot.height;
       ++latest_seq_;

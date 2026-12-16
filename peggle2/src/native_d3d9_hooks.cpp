@@ -306,9 +306,17 @@ bool IsFiniteMat4x4(const float* m) noexcept {
 }
 
 bool ValidateAndPrepare2DMatrix(const float raw[16], const std::vector<UIVertex>& verts,
-                                float out_m[16]) noexcept {
+                                float vp_w, float vp_h, float out_m[16]) noexcept {
   auto try_mat = [&](const float m[16]) -> bool {
     if (!IsFiniteMat4x4(m) || verts.empty()) return false;
+    // Free Ball batches offscreen particles with the visible bucket front.
+    // A known pixel-to-clip projection is valid even when the first sprites
+    // are far outside the viewport. Let the GPU clip those triangles.
+    const bool pixel_projection =
+        std::fabs(m[0] * vp_w - 2.f) < 1e-4f && std::fabs(m[5] * vp_h + 2.f) < 1e-4f &&
+        std::fabs(m[3] + 1.f) < 1e-4f && std::fabs(m[7] - 1.f) < 1e-4f &&
+        m[1] == 0.f && m[2] == 0.f && m[4] == 0.f && m[6] == 0.f &&
+        m[12] == 0.f && m[13] == 0.f && m[14] == 0.f && m[15] == 1.f;
     const size_t n = std::min<size_t>(verts.size(), 16u);
     float in_min_x = 1e9f, in_max_x = -1e9f, in_min_y = 1e9f, in_max_y = -1e9f;
     float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
@@ -325,7 +333,7 @@ bool ValidateAndPrepare2DMatrix(const float raw[16], const std::vector<UIVertex>
         return false;
       }
       const float nx = cx / cw, ny = cy / cw;
-      if (std::fabs(nx) > 2.5f || std::fabs(ny) > 2.5f) return false;
+      if (!pixel_projection && (std::fabs(nx) > 2.5f || std::fabs(ny) > 2.5f)) return false;
       min_x = std::min(min_x, nx); max_x = std::max(max_x, nx);
       min_y = std::min(min_y, ny); max_y = std::max(max_y, ny);
     }
@@ -386,8 +394,8 @@ bool ValidateAndPrepare2DMatrix3x4(const float raw[12], const std::vector<UIVert
   };
   if (std::fabs(raw[8]) + std::fabs(raw[9]) + std::fabs(raw[10]) < 1e-3f &&
       std::fabs(raw[11] - 1.0f) < 0.05f) {
-    if (ValidateAndPrepare2DMatrix(m_px, verts, out_m)) return true;
-    if (ValidateAndPrepare2DMatrix(m_ndc, verts, out_m)) return true;
+    if (ValidateAndPrepare2DMatrix(m_px, verts, vp_w, vp_h, out_m)) return true;
+    if (ValidateAndPrepare2DMatrix(m_ndc, verts, vp_w, vp_h, out_m)) return true;
   }
   return false;
 }
@@ -1210,7 +1218,7 @@ class NativeD3D9StateTracker {
       vs_c.inv_viewport[3] = is_fullscreen_ndc ? 0.0f : 1.0f;
     } else {
       float mat_out[16]{};
-      bool found = ValidateAndPrepare2DMatrix(&vs_consts_[0], scratch_ui_, mat_out) ||
+      bool found = ValidateAndPrepare2DMatrix(&vs_consts_[0], scratch_ui_, vp_w, vp_h, mat_out) ||
                    ValidateAndPrepare2DMatrix3x4(&vs_consts_[0], scratch_ui_, vp_w, vp_h, mat_out) ||
                    ValidateAndSelect2DPerspMatrix(vs_consts_, scratch_ui_, mat_out);
       if (found) {
