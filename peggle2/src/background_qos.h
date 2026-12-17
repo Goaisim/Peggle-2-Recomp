@@ -2,6 +2,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread/qos.h>
 #endif
 
 namespace peggle2 {
@@ -15,6 +17,8 @@ inline void ConfigureBackgroundThread() {
   qos.ControlMask = qos.StateMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
   SetThreadInformation(thread, ThreadPowerThrottling, &qos, sizeof(qos));
 #endif
+#elif defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
 #endif
 }
 }  // namespace peggle2

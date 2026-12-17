@@ -1,8 +1,9 @@
-// Native iOS UIKit shell, CAMetalLayer view, 120Hz ProMotion display link, Documents/Bundle asset
+// Native iOS UIKit shell, CAMetalLayer view, target-rate ProMotion display link, Documents/Bundle asset
 // paths, GCController input, and UITouch -> ScreenWatcher / Balljector aim bridge.
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -247,7 +248,6 @@ class IOSWindow final : public rex::ui::Window {
   }
 
   void RequestPaintImpl() override {
-    BumpUiRedrawWindow(250);
     if (g_display_link_active.load(std::memory_order_relaxed)) {
       return;
     }
@@ -793,7 +793,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   PeggleMetalView* _metalView;
   CADisplayLink* _displayLink;
   uint64_t _lastPresentedGuestSeq;
-  uint64_t _lastPresentedMs;
+
   uint64_t _next40HzDeadlineNs;
 }
 - (void)setRenderPaused:(BOOL)paused;
@@ -828,6 +828,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   layer.framebufferOnly = YES;
   layer.presentsWithTransaction = NO;
+  layer.maximumDrawableCount = 2;
   g_metal_view = _metalView;
   g_metal_layer = layer;
   g_root_vc = self;
@@ -850,21 +851,8 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   if (!_displayLink) {
     return;
   }
-  const NSInteger screen_max_hz = std::max<NSInteger>(60, [UIScreen mainScreen].maximumFramesPerSecond);
-  const float max_hz = float(std::min<NSInteger>(120, screen_max_hz));
-  const float clamped_hz = (hz <= 40 && hz > 0) ? 40.0f : std::min<float>(hz == 0 ? 120.0f : float(hz), max_hz);
-  if (@available(iOS 15.0, *)) {
-    if (clamped_hz <= 40.0f) {
-      _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(40, 40, 40);
-    } else {
-      _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, max_hz, clamped_hz);
-    }
-  } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    _displayLink.preferredFramesPerSecond = NSInteger(clamped_hz);
-#pragma clang diagnostic pop
-  }
+  const float rate = float(hz);
+  _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(rate, rate, rate);
 }
 
 - (void)setRenderPaused:(BOOL)paused {
@@ -896,7 +884,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   (void)link;
   @autoreleasepool {
     if (rex::IsAppBackgroundPaused()) return;
-    UpdatePowerAndThermalState();
+
     if (g_ios_app_ctx) g_ios_app_ctx->ExecutePendingFunctionsFromUIThread();
     const uint32_t target_hz = g_ios_target_fps.load(std::memory_order_relaxed);
     if (target_hz == 40) {
@@ -917,13 +905,12 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
     const uint64_t guest_seq = rex_ios_get_guest_frame_seq();
     const uint64_t now_ms = TouchNowMs();
     const bool new_guest_frame = (guest_seq != _lastPresentedGuestSeq);
-    const bool ui_dirty = (now_ms <= g_ui_redraw_until_ms.load(std::memory_order_relaxed)) ||
-                          ((now_ms - _lastPresentedMs) >= 250);
+    const bool ui_dirty = now_ms <= g_ui_redraw_until_ms.load(std::memory_order_relaxed);
     if (!new_guest_frame && !ui_dirty) {
       return;
     }
     _lastPresentedGuestSeq = guest_seq;
-    _lastPresentedMs = now_ms;
+
     if (g_ios_window) g_ios_window->PaintNow();
   }
 }
@@ -1862,7 +1849,7 @@ static void UpdatePowerAndThermalState() {
 }
 
 void rex_ios_set_target_fps(uint32_t hz) {
-  const uint32_t clamped = (hz > 0 && hz <= 40) ? 40u : ((hz == 0 || hz >= 120) ? 120u : 60u);
+  const uint32_t clamped = hz == 30 || hz == 40 ? hz : 60;
   if (g_ios_target_fps.exchange(clamped, std::memory_order_relaxed) == clamped) {
     return;
   }
@@ -1882,9 +1869,12 @@ bool rex_ios_is_low_power_075x_active() {
   if (!g_low_power_auto_scale_enabled.load(std::memory_order_relaxed)) {
     return false;
   }
-  UpdatePowerAndThermalState();
-  return g_low_power_mode_active.load(std::memory_order_relaxed) ||
-         g_thermal_throttle_active.load(std::memory_order_relaxed);
+  return rex_ios_power_tag()[0] != '\0';
+}
+
+const char* rex_ios_power_tag() {
+  if (g_thermal_throttle_active.load(std::memory_order_relaxed)) return "THERMAL";
+  return g_low_power_mode_active.load(std::memory_order_relaxed) ? "LPM" : "";
 }
 
 @interface PeggleAppDelegate : UIResponder <UIApplicationDelegate>

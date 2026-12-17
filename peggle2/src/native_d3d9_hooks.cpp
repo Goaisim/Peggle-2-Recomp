@@ -2,8 +2,6 @@
 #include "native_renderer.h"
 #include "native_renderer_internal.h"
 
-#if !REX_PLATFORM_IOS
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -57,6 +55,7 @@ namespace peggle2::native_renderer {
 
 using detail::GuestTextureDebugInfo;
 using detail::NativeRenderer;
+using detail::Texture;
 using detail::Pass1PSConst;
 using detail::Pass1VSConst;
 using detail::UIBlendMode;
@@ -690,7 +689,7 @@ class NativeD3D9StateTracker {
     if (!renderer_.is_ready()) {
       if (!renderer_.Initialize(false)) {
         rex::ui::Presenter::SetBypassXenosPm4(false);
-        renderer_.PublishTelemetry(true, true, false, "SDL_GPU init failed");
+        renderer_.PublishTelemetry(true, true, false, "Native renderer init failed");
         return;
       }
     }
@@ -730,7 +729,7 @@ class NativeD3D9StateTracker {
     was_active_.store(true, std::memory_order_release);
     if (!renderer_.Initialize(false)) {
       rex::ui::Presenter::SetBypassXenosPm4(false);
-      renderer_.PublishTelemetry(true, true, false, "SDL_GPU init failed");
+      renderer_.PublishTelemetry(true, true, false, "Native renderer init failed");
     }
   }
 
@@ -1134,7 +1133,7 @@ class NativeD3D9StateTracker {
       }
     }
 
-    SDL_GPUTexture* albedo = nullptr;
+    Texture* albedo = nullptr;
     GuestTextureDebugInfo tex_dbg{};
     bool is_bink_tex = false;
     bool clamp_uv = true;
@@ -1148,7 +1147,7 @@ class NativeD3D9StateTracker {
         const uint32_t ch = ((fetch[1][2] >> 13) & 0x1FFFu) + 1u;
         if ((fetch[0][1] & 0x3Fu) == 2u && (fetch[1][1] & 0x3Fu) == 2u &&
             (fetch[2][1] & 0x3Fu) == 2u && cw == (fw >> 1) && ch == (fh >> 1)) {
-          if (SDL_GPUTexture* bink = renderer_.ResolveOrUploadBinkYCbCr(
+          if (Texture* bink = renderer_.ResolveOrUploadBinkYCbCr(
                   base, fetch[0], fetch[1], fetch[2], has_fetch[3] ? fetch[3] : nullptr)) {
             albedo = bink;
             is_bink_tex = true;
@@ -1162,7 +1161,7 @@ class NativeD3D9StateTracker {
       }
       if (!is_bink_tex) {
         const uint32_t base0 = CanonicalGpuBase(fetch[0][1]);
-        SDL_GPUTexture* rt_tex = IsResolvedRtBase(base0)
+        Texture* rt_tex = IsResolvedRtBase(base0)
                                      ? renderer_.LookupResolvedSurfaceTexture(base0)
                                      : nullptr;
         if (rt_tex) {
@@ -1498,5 +1497,3 @@ extern "C" REX_FUNC(sub_826226A8) {
       base, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32, ctx.r6.u32, ctx.r7.u32);
   __imp__sub_826226A8(ctx, base);
 }
-
-#endif

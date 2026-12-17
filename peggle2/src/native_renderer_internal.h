@@ -2,8 +2,6 @@
 
 #include <rex/platform.h>
 
-#if !REX_PLATFORM_IOS
-
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -13,9 +11,22 @@
 #include <unordered_map>
 #include <vector>
 
+#if !REX_PLATFORM_IOS
 #include <SDL3/SDL.h>
+#endif
 
 namespace peggle2::native_renderer::detail {
+
+#if REX_PLATFORM_IOS
+struct Texture;
+struct MetalState;
+struct Viewport { float x, y, w, h, min_depth, max_depth; };
+struct Scissor { int x, y, w, h; };
+#else
+using Texture = SDL_GPUTexture;
+using Viewport = SDL_GPUViewport;
+using Scissor = SDL_Rect;
+#endif
 
 enum class UIBlendMode : uint8_t {
   kOpaque = 0,
@@ -83,8 +94,13 @@ class NativeRenderer {
   bool Initialize(bool debug_mode = false);
   void Shutdown();
 
+#if REX_PLATFORM_IOS
+  bool is_ready() const noexcept { return device_ != nullptr; }
+  bool pipelines_ready() const noexcept { return is_ready(); }
+#else
   bool is_ready() const noexcept { return device_ != nullptr && !init_failed_ && pipelines_ready(); }
   bool pipelines_ready() const noexcept { return pipe_pass1_ui_[0] != nullptr; }
+#endif
   uint32_t Draws2D() const noexcept { return frame_pass1_draws_; }
   uint32_t target_width() const noexcept { return target_width_; }
   uint32_t target_height() const noexcept { return target_height_; }
@@ -102,7 +118,7 @@ class NativeRenderer {
 
   void SubmitUIDraw(const UIVertex* vertices, uint32_t vertex_count, const void* indices,
                     uint32_t index_count, bool indices_32bit, const Pass1VSConst& vs_const,
-                    const Pass1PSConst& ps_const, SDL_GPUTexture* albedo_tex, UIBlendMode blend,
+                    const Pass1PSConst& ps_const, Texture* albedo_tex, UIBlendMode blend,
                     bool clamp_uv, bool force_point_sampler = false,
                     uint32_t guest_blend_control = 0, uint32_t guest_color_mask = 0xFu);
 
@@ -111,19 +127,19 @@ class NativeRenderer {
   void RecordAuxUIDraw(uint32_t target, const UIVertex* vertices, uint32_t vertex_count,
                        const void* indices, uint32_t index_count, bool indices_32bit,
                        const Pass1VSConst& vs_const, const Pass1PSConst& ps_const,
-                       SDL_GPUTexture* albedo_tex, UIBlendMode blend, bool clamp_uv,
+                       Texture* albedo_tex, UIBlendMode blend, bool clamp_uv,
                        bool force_point_sampler = false, uint32_t guest_blend_control = 0,
                        uint32_t guest_color_mask = 0xFu);
   void CaptureUISurface(uint32_t target, uint32_t phys_base, uint32_t guest_w,
                         uint32_t guest_h) noexcept;
-  SDL_GPUTexture* LookupResolvedSurfaceTexture(uint32_t phys_base) const noexcept;
+  Texture* LookupResolvedSurfaceTexture(uint32_t phys_base) const noexcept;
 
-  SDL_GPUTexture* ResolveOrUploadGuestTexture(const uint8_t* base, uint32_t guest_tex_addr,
+  Texture* ResolveOrUploadGuestTexture(const uint8_t* base, uint32_t guest_tex_addr,
                                               GuestTextureDebugInfo* out_info = nullptr);
-  SDL_GPUTexture* ResolveOrUploadFetchConstant(const uint8_t* base, const uint32_t f[6],
+  Texture* ResolveOrUploadFetchConstant(const uint8_t* base, const uint32_t f[6],
                                                GuestTextureDebugInfo* out_info = nullptr,
                                                uint32_t guest_tex_addr = 0);
-  SDL_GPUTexture* ResolveOrUploadBinkYCbCr(const uint8_t* base, const uint32_t fetch_y[6],
+  Texture* ResolveOrUploadBinkYCbCr(const uint8_t* base, const uint32_t fetch_y[6],
                                            const uint32_t fetch_cr[6], const uint32_t fetch_cb[6],
                                            const uint32_t* fetch_a);
 
@@ -138,6 +154,7 @@ class NativeRenderer {
   void AddDecodeCpuNs(uint64_t ns) noexcept { frame_cpu_ns_ += ns; }
 
  private:
+#if !REX_PLATFORM_IOS
   struct BlendSpec {
     bool blend;
     SDL_GPUBlendFactor sc, dc, sa, da;
@@ -146,6 +163,7 @@ class NativeRenderer {
     SDL_GPUBlendOp color_op = SDL_GPU_BLENDOP_ADD;
     SDL_GPUBlendOp alpha_op = SDL_GPU_BLENDOP_ADD;
   };
+#endif
 
   struct QueuedDraw {
     uint32_t vb_offset = 0;
@@ -160,12 +178,12 @@ class NativeRenderer {
     uint32_t vs_const_size = 0;
     uint32_t ps_const_offset = 0;
     uint32_t ps_const_size = 0;
-    SDL_GPUTexture* albedo_tex = nullptr;
+    Texture* albedo_tex = nullptr;
     UIBlendMode ui_blend = UIBlendMode::kOpaque;
     uint32_t guest_blend_control = 0;
     uint32_t guest_color_mask = 0xFu;
-    SDL_GPUViewport viewport{};
-    SDL_Rect scissor{};
+    Viewport viewport{};
+    Scissor scissor{};
   };
 
   struct UISurface {
@@ -176,8 +194,8 @@ class NativeRenderer {
   };
 
   struct ResolvedSurfaceTarget {
-    SDL_GPUTexture* color_tex = nullptr;
-    SDL_GPUTexture* depth_tex = nullptr;
+    Texture* color_tex = nullptr;
+    Texture* depth_tex = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
   };
@@ -217,7 +235,7 @@ class NativeRenderer {
   };
 
   struct CachedGuestTexture {
-    SDL_GPUTexture* texture = nullptr;
+    Texture* texture = nullptr;
     uint32_t last_used_frame = 0;
     uint32_t last_checked_frame = 0;
     uint32_t width = 0;
@@ -234,13 +252,14 @@ class NativeRenderer {
   };
 
   struct PendingTexUpload {
-    SDL_GPUTexture* tex = nullptr;
+    Texture* tex = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t offset = 0;
     bool generate_mips = false;
   };
 
+#if !REX_PLATFORM_IOS
   struct AsyncFrameSlot {
     SDL_GPUTransferBuffer* download_tb = nullptr;
     uint32_t download_tb_bytes = 0;
@@ -262,13 +281,25 @@ class NativeRenderer {
   bool ResizeRenderTargets(uint32_t new_render_w, uint32_t new_render_h, uint32_t new_out_w,
                            uint32_t new_out_h, bool need_fsr_easu, bool need_fsr_rcas);
   bool CreatePassPipelines();
+#endif
   bool EnsureTextureUploadBuffer(uint32_t needed_bytes);
   bool EnqueueAuxDraw(std::vector<QueuedDraw>& dst_list, const UIVertex* vertices,
                       uint32_t vertex_count, const void* indices, uint32_t index_count,
                       bool indices_32bit, const Pass1VSConst& vs_const,
-                      const Pass1PSConst& ps_const, SDL_GPUTexture* albedo_tex,
+                      const Pass1PSConst& ps_const, Texture* albedo_tex,
                       UIBlendMode blend, bool clamp_uv, bool force_point_sampler,
                       uint32_t guest_blend_control, uint32_t guest_color_mask);
+#if REX_PLATFORM_IOS
+  MetalState* device_ = nullptr;
+  Texture* white_texture_ = nullptr;
+  Texture* fallback_checker_tex_ = nullptr;
+  Texture* UploadTexture(uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels);
+  Texture* UploadVideo(uint32_t width, uint32_t height, bool alpha);
+  bool PrepareTargets(uint32_t width, uint32_t height);
+  bool PrepareAux(ResolvedSurfaceTarget& target, uint32_t width, uint32_t height);
+  bool use_point_ = false;
+  void FlushPendingTextureReleases();
+#else
   void RenderDrawListToPass(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* rp,
                             const std::vector<QueuedDraw>& draws, uint32_t pass_w,
                             uint32_t pass_h);
@@ -286,12 +317,12 @@ class NativeRenderer {
   bool init_failed_ = false;
 
   SDL_GPUTextureFormat depth_format_ = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
-  SDL_GPUTexture* offscreen_color_ = nullptr;
-  SDL_GPUTexture* offscreen_depth_ = nullptr;
-  SDL_GPUTexture* fsr_easu_color_ = nullptr;
-  SDL_GPUTexture* fsr_output_color_ = nullptr;
-  SDL_GPUTexture* white_texture_ = nullptr;
-  SDL_GPUTexture* fallback_checker_tex_ = nullptr;
+  Texture* offscreen_color_ = nullptr;
+  Texture* offscreen_depth_ = nullptr;
+  Texture* fsr_easu_color_ = nullptr;
+  Texture* fsr_output_color_ = nullptr;
+  Texture* white_texture_ = nullptr;
+  Texture* fallback_checker_tex_ = nullptr;
 
   SDL_GPUBuffer* vertex_buffer_ = nullptr;
   SDL_GPUBuffer* index_buffer_ = nullptr;
@@ -314,13 +345,14 @@ class NativeRenderer {
   SDL_GPUShader* fsr_rcas_ps_ = nullptr;
   SDL_GPUGraphicsPipeline* pipe_fsr_easu_ = nullptr;
   SDL_GPUGraphicsPipeline* pipe_fsr_rcas_ = nullptr;
+#endif
 
   uint32_t target_width_ = 1280;
   uint32_t target_height_ = 720;
   uint32_t output_width_ = 1280;
   uint32_t output_height_ = 720;
-  SDL_GPUViewport current_viewport_{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
-  SDL_Rect current_scissor_{0, 0, 1280, 720};
+  Viewport current_viewport_{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+  Scissor current_scissor_{0, 0, 1280, 720};
 
   bool frame_open_ = false;
   float clear_color_[4]{0.0f, 0.0f, 0.0f, 1.0f};
@@ -335,17 +367,29 @@ class NativeRenderer {
   std::vector<ResolvedSurfaceJob> resolved_surface_jobs_;
   size_t resolved_job_count_ = 0;
   std::unordered_map<uint32_t, ResolvedSurfaceTarget> resolved_surfaces_;
+#if REX_PLATFORM_IOS
+  struct MappedGeometry {
+    uint8_t* bytes = nullptr;
+    size_t used = 0;
+    size_t size() const { return used; }
+    uint8_t* data() const { return bytes; }
+    void resize(size_t count) { used = count; }
+    void clear() { used = 0; }
+  };
+  MappedGeometry staging_vb_, staging_ib_;
+#else
   std::vector<uint8_t> staging_vb_;
   std::vector<uint8_t> staging_ib_;
+#endif
   std::vector<uint8_t> staging_consts_;
   std::vector<uint8_t> tex_upload_staging_;
   std::vector<PendingTexUpload> pending_tex_uploads_;
-  std::vector<SDL_GPUTexture*> pending_release_textures_;
+  std::vector<Texture*> pending_release_textures_;
   std::vector<uint8_t> tex_decode_scratch_;
   std::unordered_map<GuestTextureKey, CachedGuestTexture, GuestTextureKeyHash> tex_cache_;
   uint64_t last_hd_sig_ = 0;
 
-  SDL_GPUTexture* bink_tex_ = nullptr;
+  Texture* bink_tex_ = nullptr;
   uint32_t bink_w_ = 0;
   uint32_t bink_h_ = 0;
   uint32_t bink_last_frame_id_ = 0;
@@ -356,6 +400,7 @@ class NativeRenderer {
   std::vector<uint8_t> bink_a_;
   std::vector<uint8_t> bink_rgba_;
 
+#if !REX_PLATFORM_IOS
   std::array<AsyncFrameSlot, kAsyncReadbackSlots> async_slots_{};
   uint32_t next_slot_ = 0;
   mutable std::mutex latest_frame_mutex_;
@@ -365,6 +410,7 @@ class NativeRenderer {
   uint32_t latest_h_ = 0;
   uint64_t latest_seq_ = 0;
 
+#endif
   uint64_t frame_cpu_ns_ = 0;
   float smoothed_cpu_ms_ = 0.0f;
   float smoothed_gpu_ms_ = 0.0f;
@@ -378,5 +424,3 @@ void ComputeTargetAndOutputResolution(uint32_t& out_render_w, uint32_t& out_rend
 NativeRenderer& GetGlobalRenderer() noexcept;
 
 }  // namespace peggle2::native_renderer::detail
-
-#endif

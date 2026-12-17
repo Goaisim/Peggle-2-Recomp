@@ -61,6 +61,9 @@ if(APPLE AND IOS)
 
     set(PEGGLE2_IOS_SOURCES
         ios/main_ios.mm
+        src/native_renderer.cpp
+        src/native_renderer_metal.mm
+        src/native_d3d9_hooks.cpp
         ios/rexvideo_metal.mm
         ios/msl_translator.cpp
         ios/rexaudio_ios.mm
@@ -69,6 +72,7 @@ if(APPLE AND IOS)
     set_source_files_properties(
         ios/main_ios.mm
         ios/rexvideo_metal.mm
+        src/native_renderer_metal.mm
         ios/rexaudio_ios.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
@@ -77,6 +81,7 @@ if(APPLE AND IOS)
         ${PEGGLE2_SOURCES}
         ${PEGGLE2_IOS_SOURCES}
     )
+    set_target_properties(peggle2 PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
 
     if(PEGGLE2_GENERATED_SOURCES)
         add_library(peggle2_recomp OBJECT ${PEGGLE2_GENERATED_SOURCES})

@@ -242,5 +242,6 @@ void rex_ios_audio_set_paused(bool paused);
 void rex_ios_set_target_fps(uint32_t hz);
 void rex_ios_set_low_power_auto_scale_enabled(bool enabled);
 bool rex_ios_is_low_power_075x_active();
+const char* rex_ios_power_tag();
 
 #endif

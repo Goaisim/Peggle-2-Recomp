@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <rex/graphics/host_texture_override.h>
+#include <rex/platform.h>
 
 namespace peggle2::hd {
 
@@ -43,6 +44,12 @@ struct DecodedTexture {
   uint32_t hd_height = 0;
   uint32_t raw_bytes = 0;
   std::vector<uint8_t> data;  // Tightly-packed BC3 blocks (raw_bytes)
+#if REX_PLATFORM_IOS
+  std::vector<uint8_t> rgba;
+  size_t CacheBytes() const { return data.size() + rgba.size(); }
+#else
+  size_t CacheBytes() const { return data.size(); }
+#endif
 };
 
 /// Thread-safe, non-blocking async streaming provider for peggle2_hd.pack.
@@ -65,6 +72,7 @@ class HdTexturePack final : public rex::graphics::HostTextureOverrideProvider {
 
   /// Controls whether HD overrides are active (toggled live via F1 Settings).
   void SetEnabled(bool enabled);
+  void PausePrewarm(bool paused);
   bool IsEnabled() const override;
 
   /// True if a valid HD texture pack has been discovered and memory-mapped.

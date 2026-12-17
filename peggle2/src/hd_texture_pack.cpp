@@ -41,6 +41,7 @@
 #endif
 #if REX_PLATFORM_IOS
 #include <pthread/qos.h>
+#include "native_renderer.h"
 #endif
 #endif
 #include "background_qos.h"
@@ -417,6 +418,7 @@ struct HdTexturePack::Impl {
 
   // Worker pool state (protected by queue_mutex).
   bool stopping = false;
+  bool prewarm_paused = false;
   size_t worker_count = 0;
   size_t inflight_count = 0;
   std::vector<std::thread> workers;
@@ -717,6 +719,8 @@ void HdTexturePack::SetEnabled(bool enabled) {
     if (!enabled) {
       {
         std::lock_guard<std::mutex> qlock(impl_->queue_mutex);
+        for (const auto& job : impl_->demand_queue) impl_->queued_or_inflight.erase(job.lru_key);
+        for (const auto& job : impl_->prewarm_queue) impl_->queued_or_inflight.erase(job.lru_key);
         impl_->demand_queue.clear();
         impl_->prewarm_queue.clear();
       }
@@ -847,8 +851,21 @@ bool HdTexturePack::DecodeEntryFromMappedPack(const PackEntry& entry, uint32_t c
     error_reason_out = "XXH3 checksum mismatch while decoding HD atlas";
     return false;
   }
+#if REX_PLATFORM_IOS
+  if (native_renderer::IsNativeRendererActive() && entry.hd_width <= 4096 && entry.hd_height <= 4096) {
+    native_renderer::ExpandHdAtlas(decoded->data.data(), entry.hd_width, entry.hd_height, decoded->rgba);
+  }
+#endif
   out = std::move(decoded);
   return true;
+}
+
+void HdTexturePack::PausePrewarm(bool paused) {
+  {
+    std::lock_guard lock(impl_->queue_mutex);
+    impl_->prewarm_paused = paused;
+  }
+  if (!paused) impl_->queue_cv.notify_all();
 }
 
 void HdTexturePack::WorkerLoop() {
@@ -861,7 +878,8 @@ void HdTexturePack::WorkerLoop() {
     {
       std::unique_lock<std::mutex> qlock(impl_->queue_mutex);
       impl_->queue_cv.wait(qlock, [this] {
-        return impl_->stopping || !impl_->demand_queue.empty() || !impl_->prewarm_queue.empty();
+        return impl_->stopping || !impl_->demand_queue.empty() ||
+               (!impl_->prewarm_paused && !impl_->prewarm_queue.empty());
       });
       if (impl_->stopping) {
         return;
@@ -889,18 +907,18 @@ void HdTexturePack::WorkerLoop() {
 
     if (ok && decoded) {
       std::lock_guard<std::mutex> clock(impl_->cache_mutex);
-      if (decoded->raw_bytes <= impl_->cache_budget_bytes &&
+      if (decoded->CacheBytes() <= impl_->cache_budget_bytes &&
           impl_->cache_map.find(job.lru_key) == impl_->cache_map.end()) {
-        while (impl_->cache_used_bytes + decoded->raw_bytes > impl_->cache_budget_bytes &&
+        while (impl_->cache_used_bytes + decoded->CacheBytes() > impl_->cache_budget_bytes &&
                !impl_->lru_list.empty()) {
           const auto& victim = impl_->lru_list.back();
-          impl_->cache_used_bytes -= victim.second->raw_bytes;
+          impl_->cache_used_bytes -= victim.second->CacheBytes();
           impl_->cache_map.erase(victim.first);
           impl_->lru_list.pop_back();
         }
         impl_->lru_list.emplace_front(job.lru_key, decoded);
         impl_->cache_map[job.lru_key] = impl_->lru_list.begin();
-        impl_->cache_used_bytes += decoded->raw_bytes;
+        impl_->cache_used_bytes += decoded->CacheBytes();
       }
     } else if (!ok && err_reason && impl_->available.load(std::memory_order_acquire)) {
       REXLOG_ERROR("[hd] Async decode failed for key {:016X}: {}", job.lru_key.key, err_reason);
@@ -968,7 +986,13 @@ LookupStatus HdTexturePack::AcquireDecodedByKey(uint64_t pack_key, uint32_t gues
     if (it != impl_->cache_map.end()) {
       impl_->lru_list.splice(impl_->lru_list.begin(), impl_->lru_list, it->second);
       tex_out = it->second->second;
-      impl_->recent_pinned[impl_->recent_pin_cursor++ % kRecentPinSlots] = tex_out;
+#if REX_PLATFORM_IOS
+      // Native callers own the decoded atlas. Only Xenos needs a pin between Query and ReadData.
+      if (!native_renderer::IsNativeRendererActive())
+#endif
+      {
+        impl_->recent_pinned[impl_->recent_pin_cursor++ % kRecentPinSlots] = tex_out;
+      }
       return LookupStatus::kReady;
     }
     for (const auto& pinned : impl_->recent_pinned) {
@@ -987,6 +1011,17 @@ LookupStatus HdTexturePack::AcquireDecodedByKey(uint64_t pack_key, uint32_t gues
   // Enqueue onto high-priority demand queue (capped & deduplicated) and return immediately.
   {
     std::lock_guard<std::mutex> qlock(impl_->queue_mutex);
+    // A queued prewarm must never block a visible atlas during thermal throttling.
+    if (impl_->prewarm_paused && impl_->demand_queue.size() < kMaxPendingDemandQueue) {
+      auto& jobs = impl_->prewarm_queue;
+      auto it = std::find_if(jobs.begin(), jobs.end(),
+                             [&](const QueueJob& job) { return job.lru_key == lru_key; });
+      if (it != jobs.end()) {
+        impl_->demand_queue.push_back(*it);
+        jobs.erase(it);
+        impl_->queue_cv.notify_one();
+      }
+    }
     if (!impl_->stopping && impl_->queued_or_inflight.find(lru_key) == impl_->queued_or_inflight.end()) {
       if (impl_->demand_queue.size() < kMaxPendingDemandQueue) {
         impl_->queued_or_inflight.insert(lru_key);
@@ -1054,6 +1089,7 @@ bool HdTexturePack::ReadData(const rex::graphics::HostTextureOverrideRequest& re
 
 void HdTexturePack::TrimScratchMemory() {
   std::lock_guard<std::mutex> clock(impl_->cache_mutex);
+  impl_->recent_pinned.fill(nullptr);
   impl_->lru_list.clear();
   impl_->cache_map.clear();
   impl_->cache_used_bytes = 0;
@@ -1073,7 +1109,7 @@ void HdTexturePack::SetCacheBudgetBytesForTests(size_t bytes) {
   impl_->cache_budget_bytes = bytes;
   while (impl_->cache_used_bytes > impl_->cache_budget_bytes && !impl_->lru_list.empty()) {
     const auto& victim = impl_->lru_list.back();
-    impl_->cache_used_bytes -= victim.second->raw_bytes;
+    impl_->cache_used_bytes -= victim.second->CacheBytes();
     impl_->cache_map.erase(victim.first);
     impl_->lru_list.pop_back();
   }

@@ -234,7 +234,7 @@ static const FpsPresetInfo kFpsPresets[kFpsCount] = {
 
 #if REX_PLATFORM_IOS
 static constexpr int kFpsCycleOrder[] = {
-  kFps40, kFps60, kFps120,
+  kFps30, kFps40, kFps60,
 };
 #else
 static constexpr int kFpsCycleOrder[] = {
@@ -259,10 +259,11 @@ static int TargetFpsIndexFromHz(int32_t hz) {
     case 40: return kFps40;
     case 60: return kFps60;
 #if REX_PLATFORM_IOS
-    case 72: return kFps60;
+    case 30: return kFps30;
+    case 72:
     case 120:
     case 144:
-    case 0: return kFps120;
+    case 0: return kFps60;
 #else
     case 72: return kFps72;
     case 120: return kFps120;
@@ -344,6 +345,8 @@ static std::atomic<int> g_opt_sens{kSensMedium};            // Default: Medium
 static std::atomic<int> g_opt_mouse_swap{kSwapAuto};        // Default: Auto (Windows SM_SWAPBUTTON)
 static std::atomic<int> g_opt_touch_controls{kTouchControlsShow};  // Show corner A/B/Start strip
 #if REX_PLATFORM_IOS
+static std::atomic<int> g_opt_renderer{peggle2::native_renderer::kRendererXenos};
+static std::atomic<int> g_ios_effective_res{kRes720p};
 static std::atomic<int> g_opt_low_power_scale{1};  // Auto 0.75x in Low Power Mode / Serious thermal
 #else
 static std::atomic<int> g_opt_edram_mode{kEdramAuto};  // Auto (RTV/FBO on iGPU) / RTV / ROV
@@ -365,9 +368,10 @@ static std::atomic<bool> g_cheats_submenu_open{false};
 static std::atomic<int> g_selected_menu_item{0};
 static std::atomic<int> g_selected_cheat_item{0};
 #if REX_PLATFORM_IOS
-constexpr int kMenuIdxArtPack = 15;
-constexpr int kMenuIdxMagicalMasters = 16;
-constexpr int kMenuItemCount = 18;
+constexpr int kMenuIdxRenderer = 15;
+constexpr int kMenuIdxArtPack = 16;
+constexpr int kMenuIdxMagicalMasters = 17;
+constexpr int kMenuItemCount = 19;
 #else
 constexpr int kMenuIdxRenderer = 17;
 constexpr int kMenuIdxArtPack = 18;
@@ -571,6 +575,7 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
   { "touch_buttons", &g_opt_touch_controls, kTouchControlsShow,    kTouchControlsCount },
 #if REX_PLATFORM_IOS
   { "low_power_scale", &g_opt_low_power_scale, 1,                  2 },
+  { "renderer", &g_opt_renderer, peggle2::native_renderer::kRendererXenos, peggle2::native_renderer::kRendererCount },
 #else
   { "edram_mode",    &g_opt_edram_mode,     kEdramAuto,            kEdramCount },
   { "graphics_api",  &g_opt_graphics_api,   kApiD3D12,             kApiCount },
@@ -673,15 +678,12 @@ static void LoadUserSettings(const std::filesystem::path& path) {
         if (key == e.key && val >= 0 && val < e.count) {
           if (key == "target_fps") {
             g_ini_had_target_fps = true;
+#if REX_PLATFORM_IOS
+            val = TargetFpsIndexFromHz(kFpsPresets[val].hz);
+#else
             if (val == kFps30) {
               val = kDefaultTargetFpsIdx;
               reset_saved_30hz = true;
-            }
-#if REX_PLATFORM_IOS
-            if (val == kFps72) {
-              val = kFps60;
-            } else if (val == kFps144 || val == kFpsUncapped) {
-              val = kFps120;
             }
 #endif
           }
@@ -801,6 +803,7 @@ static void ApplyFsrSharpnessSetting(int sharp_idx, bool persist_toml) {
     }
   }
 }
+#endif
 
 static void ApplyRendererSetting(int mode, bool notify) {
   const int clamped = (mode == peggle2::native_renderer::kRendererXenos)
@@ -816,6 +819,7 @@ static void ApplyRendererSetting(int mode, bool notify) {
   }
 }
 
+#if !REX_PLATFORM_IOS
 static void ApplyEdramModeSetting(int mode, bool persist_toml) {
   const char* d3d12_val = "";
   const char* vk_val = "";
@@ -902,6 +906,7 @@ static void ApplyTexFilterSetting(int effective_tex_idx, bool persist_toml) {
   }
 #else
   (void)persist_toml;
+  peggle2::native_renderer::SetTexUpscaleOption(effective_tex_idx == kTexOverride ? 3 : 0, 0.f);
   rex::ui::Presenter::RefreshGuestOutputPaintConfig();
 #endif
 }
@@ -974,9 +979,9 @@ static void StepSettingItem(int index, int dir) {
     ApplyGraphicsApiSetting(next, true);
   } else if (index == 16) {
     ApplyFsrSharpnessSetting(next, true);
+#endif
   } else if (index == kMenuIdxRenderer) {
     ApplyRendererSetting(next, true);
-#endif
   } else if (index == kMenuIdxArtPack) {
     peggle2::hd::GetHdTexturePack().SetEnabled(next == 0);
   }
@@ -1022,8 +1027,8 @@ static void ResetUserSettings() {
   ApplyGraphicsApiSetting(kApiD3D12, true);
   ApplyFsrSharpnessSetting(kDefaultFsrSharpIdx, true);
   ApplyTexFilterSetting(kDefaultTexFilter, true);
-  ApplyRendererSetting(peggle2::native_renderer::kRendererNative, true);
 #endif
+  ApplyRendererSetting(g_opt_renderer.load(), true);
   peggle2::hd::GetHdTexturePack().SetEnabled(true);
   SaveUserSettings();
 }
@@ -2342,8 +2347,9 @@ static void RunColliderSelfCheck() {
     TC_ASSERT(StepFpsPresetIndex(kFps40, 1) == kFps60);
     TC_ASSERT(StepFpsPresetIndex(kFps60, -1) == kFps40);
 #if REX_PLATFORM_IOS
-    TC_ASSERT(StepFpsPresetIndex(kFps60, 1) == kFps120);
-    TC_ASSERT(TargetFpsIndexFromHz(144) == kFps120);
+    TC_ASSERT(StepFpsPresetIndex(kFps60, 1) == kFps30);
+    TC_ASSERT(TargetFpsIndexFromHz(30) == kFps30);
+    TC_ASSERT(TargetFpsIndexFromHz(144) == kFps60);
 #else
     TC_ASSERT(StepFpsPresetIndex(kFps120, 1) == kFps144);
     TC_ASSERT(TargetFpsIndexFromHz(120) == kFps120);
@@ -3065,9 +3071,12 @@ extern "C" unsigned TakeNativeUiDrawCount();
 extern "C" uint32_t GetActiveTargetFps() {
   int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
-  if (g_power_mode.load(std::memory_order_relaxed)) return 40;
   const uint32_t hz = kFpsPresets[fps_idx].hz;
-#if !REX_PLATFORM_IOS
+#if REX_PLATFORM_IOS
+  if (hz == 30) return 30;
+  return hz == 40 || g_power_mode.load() || rex_ios_power_tag()[0] ? 40 : 60;
+#else
+  if (g_power_mode.load(std::memory_order_relaxed)) return 40;
   // Select the SDK's guest-frame gate for high refresh displays. Explicit
   // uncapped presentation remains available for profiling.
   if (hz > 60 && g_opt_limiter.load(std::memory_order_relaxed) != kLimiterUncapped) return 60;
@@ -3385,7 +3394,7 @@ extern "C" REX_FUNC(sub_8261FE50) {
   int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
   int limiter_idx = g_opt_limiter.load(std::memory_order_relaxed);
-  const bool is_uncapped = !g_power_mode.load(std::memory_order_relaxed) &&
+  const bool is_uncapped = !REX_PLATFORM_IOS && !g_power_mode.load(std::memory_order_relaxed) &&
       (fps_idx == kFpsUncapped || limiter_idx == kLimiterUncapped);
   rex::ui::Presenter::SetUncappedPresent(is_uncapped);
 
@@ -3421,7 +3430,28 @@ extern "C" REX_FUNC(sub_8261FE50) {
   }
 
   int res_idx = g_opt_res.load(std::memory_order_relaxed);
-#if !REX_PLATFORM_IOS
+#if REX_PLATFORM_IOS
+  const bool cooler = g_power_mode.load() || rex_ios_power_tag()[0];
+  static int was_cooler = -1;
+  if (int(cooler) != was_cooler) {
+    peggle2::hd::GetHdTexturePack().PausePrewarm(cooler);
+    was_cooler = cooler;
+  }
+  rex_ios_set_low_power_auto_scale_enabled(g_opt_low_power_scale.load() != 0);
+  const bool lp_075 = rex_ios_is_low_power_075x_active();
+  if (cooler) {
+    res_idx = std::min(res_idx, int(lp_075 ? kRes540p : kRes720p));
+  }
+  // Space target reallocations across guest ticks. Keep the saved preference intact.
+  static unsigned settle_ticks = 0;
+  if (last_synced_res > res_idx && cooler) {
+    res_idx = settle_ticks ? last_synced_res : last_synced_res - 1;
+    settle_ticks = settle_ticks ? settle_ticks - 1 : 29;
+  } else {
+    settle_ticks = 0;
+  }
+  g_ios_effective_res.store(res_idx);
+#else
   if (g_desktop_window) {
     peggle2::native_renderer::SetWindowPhysicalSize(g_desktop_window->GetActualPhysicalWidth(),
                                                      g_desktop_window->GetActualPhysicalHeight());
@@ -3455,9 +3485,6 @@ extern "C" REX_FUNC(sub_8261FE50) {
 
   int tex_idx = g_opt_tex.load(std::memory_order_relaxed);
 #if REX_PLATFORM_IOS
-  rex_ios_set_low_power_auto_scale_enabled(
-      g_opt_low_power_scale.load(std::memory_order_relaxed) != 0);
-  const bool lp_075 = rex_ios_is_low_power_075x_active();
   static bool s_last_lp_075 = false;
   if (lp_075 != s_last_lp_075) {
     last_synced_tex = -1;
@@ -4768,7 +4795,8 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
       int vsync_idx = g_opt_vsync.load(std::memory_order_relaxed);
       int limiter_idx = g_opt_limiter.load(std::memory_order_relaxed);
-      bool is_uncapped = (fps_idx == kFpsUncapped) || (limiter_idx == kLimiterUncapped);
+      bool is_uncapped = !REX_PLATFORM_IOS &&
+          ((fps_idx == kFpsUncapped) || (limiter_idx == kLimiterUncapped));
 
       float ren_fps = g_telemetry_rendered_fps.load(std::memory_order_relaxed);
       float host_fps = g_telemetry_host_fps.load(std::memory_order_relaxed);
@@ -4809,11 +4837,14 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       }
 #endif
 #if REX_PLATFORM_IOS
-      if (rex_ios_is_low_power_075x_active()) {
-        ren_w = 960;
-        ren_h = 540;
-        ren_scale = 0.75f;
+      if (rex::ui::Presenter::IsBypassXenosPm4()) {
+        constexpr float scales[] = {0.25f, 0.5f, 0.75f, 1.f, 1.5f, 2.f, 3.f};
+        ren_scale = scales[g_ios_effective_res.load()];
+      } else {
+        ren_scale = rex_ios_is_low_power_075x_active() ? 0.75f : 1.f;
       }
+      ren_w = uint32_t(1280 * ren_scale);
+      ren_h = uint32_t(720 * ren_scale);
 #endif
 
       int aim_mode_hud = g_opt_mouse_aim.load(std::memory_order_relaxed);
@@ -4885,7 +4916,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 #if REX_PLATFORM_IOS
         (void)minimal;
         const RexIosPerfSnapshot ios_perf = rex_ios_get_perf_snapshot();
-        ImGui::Text("Perf: CPU=%.2f Enc=%.2f GPU=%.2f Draws=%u TexUp=%u Scale=%.2fx Therm=%s",
+        ImGui::Text("%s Perf: CPU=%.2f Enc=%.2f GPU=%.2f Draws=%u TexUp=%u Scale=%.2fx Therm=%s", rex_ios_power_tag(),
                     ios_perf.cpu_ms, ios_perf.enc_ms, ios_perf.gpu_ms,
                     ios_perf.draws_per_frame, ios_perf.tex_uploads_per_frame,
                     ren_scale, rex_ios_get_thermal_state_name());
@@ -5362,12 +5393,16 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       });
 
       // 3. FPS Limiter Mode
+#if REX_PLATFORM_IOS
+      ImGui::Text("Display Link: %u Hz", GetActiveTargetFps());
+#else
       int limiter_idx = g_opt_limiter.load(std::memory_order_relaxed);
       const char* limiter_names[kLimiterCount] = { "Match Target Hz", "Uncapped Present" };
       draw_option(2, "FPS Limiter Mode:", limiter_names[limiter_idx], [](int dir) {
         int cur = g_opt_limiter.load(std::memory_order_relaxed);
         g_opt_limiter.store((cur + dir + kLimiterCount) % kLimiterCount, std::memory_order_relaxed);
       });
+#endif
 
       // 4. Resolution Scale
       int res_idx = g_opt_res.load(std::memory_order_relaxed);
@@ -5520,15 +5555,22 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         g_opt_fsr_sharp.store(next, std::memory_order_relaxed);
         ApplyFsrSharpnessSetting(next, true);
       });
+#endif
 
       // 18. Renderer Backend (live F5 toggle: Native SDL_GPU vs Emulated Xenos)
       {
         const int ren_idx = g_opt_renderer.load(std::memory_order_relaxed);
+#if REX_PLATFORM_IOS
+        const char* ren_label = ren_idx == peggle2::native_renderer::kRendererNative
+            ? (peggle2::native_renderer::IsNativeRendererActive() ? "Native (Metal)" : "Xenos (Fallback)")
+            : "Emulated Xenos";
+#else
         const auto nt_menu = rex::ui::Presenter::GetNativeRendererTelemetry();
         const char* ren_label = (ren_idx == peggle2::native_renderer::kRendererNative)
             ? (nt_menu.bypass_effective ? "Native (SDL_GPU) [F5]"
                                         : "Native (Warmup/Fallback)")
             : "Emulated Xenos [F5]";
+#endif
         draw_option(kMenuIdxRenderer, "Renderer:", ren_label, [](int dir) {
           (void)dir;
           int cur = g_opt_renderer.load(std::memory_order_relaxed);
@@ -5539,7 +5581,6 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
           ApplyRendererSetting(next, true);
         });
       }
-#endif
 
       // Art Pack: live toggle between PS4 1080p HD (when installed) and Xbox 360 Original
       {
@@ -5905,6 +5946,9 @@ void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
   auto& hd_pack = peggle2::hd::GetHdTexturePack();
   hd_pack.SetSearchPaths(std::move(asset_roots));
   hd_pack.SetEnabled(g_opt_art_pack.load(std::memory_order_relaxed) == 0);
+#if REX_PLATFORM_IOS
+  hd_pack.PausePrewarm(g_power_mode.load() || rex_ios_power_tag()[0]);
+#endif
   hd_pack.EnsureLoaded();
   rex::graphics::SetHostTextureOverrideProvider(&hd_pack);
 
@@ -6240,13 +6284,14 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
                                     : peggle2::native_renderer::kRendererNative,
                          std::memory_order_relaxed);
   }
-  peggle2::native_renderer::SetResolutionScaleOption(g_opt_res.load(std::memory_order_relaxed));
-  ApplyRendererSetting(g_opt_renderer.load(std::memory_order_relaxed), false);
+
   // Desktop Extreme Fever dips slightly over 16ms on the guest thread; default frameskip off.
   if (!rex::cvar::HasNonDefaultValue("adaptive_frameskip")) {
     rex::cvar::SetFlagByName("adaptive_frameskip", "false");
   }
 #endif
+  peggle2::native_renderer::SetResolutionScaleOption(g_opt_res.load(std::memory_order_relaxed));
+  ApplyRendererSetting(g_opt_renderer.load(std::memory_order_relaxed), false);
   if (HasCmdFlag("--test_cheats") || IsEnvFlagEnabled("PEGGLE_TEST_CHEATS")) {
     peggle2::cheats::ArmAutomatedTestSuite();
   }
@@ -6268,13 +6313,11 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
     printf("[TEST-REPLAY] Enabled auto-replay mode (colliders=On, timeout=55s)\n");
     fflush(stdout);
   }
+#if REX_PLATFORM_IOS
+  g_target_fps_index.store(TargetFpsIndexFromHz(kFpsPresets[g_target_fps_index.load()].hz));
+#else
   if (g_target_fps_index.load(std::memory_order_relaxed) == kFps30) {
     g_target_fps_index.store(kDefaultTargetFpsIdx, std::memory_order_relaxed);
-  }
-#if REX_PLATFORM_IOS
-  if (int cur_idx = g_target_fps_index.load(std::memory_order_relaxed);
-      cur_idx == kFps72 || cur_idx == kFps144 || cur_idx == kFpsUncapped) {
-    g_target_fps_index.store(cur_idx == kFps72 ? kFps60 : kFps120, std::memory_order_relaxed);
   }
 #endif
   const uint32_t startup_hz = GetActiveTargetFps();
@@ -7242,7 +7285,7 @@ extern "C" REX_FUNC(sub_8260D410) {
             show_colliders || g_test_replay_mode.load(std::memory_order_relaxed) ||
             (cursor_enabled && !s_controller_active && !menu_open);
         rex::ui::Presenter::SetScreenWatcherPaused(
-            rex::ui::Presenter::IsBypassXenosPm4() ||
+            (!REX_PLATFORM_IOS && rex::ui::Presenter::IsBypassXenosPm4()) ||
             (in_gameplay ? !sw_needed_gameplay : !sw_needed_menu));
 
         g_hud_cursor_nx.store(norm_x, std::memory_order_relaxed);
@@ -7572,7 +7615,7 @@ extern "C" REX_FUNC(sub_8260D410) {
         }
       } else {
         rex::ui::Presenter::SetScreenWatcherPaused(
-            rex::ui::Presenter::IsBypassXenosPm4() ||
+            (!REX_PLATFORM_IOS && rex::ui::Presenter::IsBypassXenosPm4()) ||
             ((g_opt_ui_colliders.load(std::memory_order_relaxed) != kCollidersOn) &&
              !g_test_replay_mode.load(std::memory_order_relaxed)));
         g_hud_cursor_valid.store(false, std::memory_order_relaxed);

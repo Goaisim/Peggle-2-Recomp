@@ -7,6 +7,9 @@
 #include <dispatch/dispatch.h>
 
 #include "ios_bridge.h"
+#include "native_metal.h"
+
+extern "C" uint32_t GetActiveTargetFps();
 #include "msl_prelude.h"
 #include "msl_translator.h"
 #include "../src/rex_engine_monitor.h"
@@ -217,6 +220,9 @@ struct MetalEncScope {
 };
 static std::atomic<uint32_t> g_cur_buf_allocs{0};
 static std::atomic<uint64_t> g_guest_frame_seq{0};
+static std::mutex g_native_mutex;
+static id<MTLCommandQueue> g_native_queue = nil;
+static id<MTLTexture> g_native_frame = nil;
 static std::mutex g_metal_cmd_mutex;
 static std::atomic<uint64_t> g_next_metal_cmd_id{1};
 static id<MTLCommandBuffer> g_last_inflight_cmd = nil;
@@ -1024,6 +1030,7 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info, bool) override {
+    if (rex::ui::Presenter::IsBypassXenosPm4()) return true;
     MetalEncScope enc_timer(frame_enc_ns_);
     @autoreleasepool {
     auto& regs = *register_file_;
@@ -1317,6 +1324,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
 
   bool IssueCopy() override {
+    if (rex::ui::Presenter::IsBypassXenosPm4()) return true;
     MetalEncScope enc_timer(frame_enc_ns_);
     @autoreleasepool {
     const auto& regs = *register_file_;
@@ -1420,7 +1428,15 @@ class MetalCommandProcessor final : public CommandProcessor {
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t fb_width, uint32_t fb_height) override {
     @autoreleasepool {
       const auto swap_t0 = std::chrono::steady_clock::now();
-      const bool skip_present = skip_gpu_draw() || skip_swap_present();
+      const bool native = rex::ui::Presenter::IsBypassXenosPm4();
+      id<MTLTexture> frame = nil;
+      if (native) {
+        std::lock_guard lock(g_native_mutex);
+        frame = g_native_frame;
+        g_native_frame = nil;
+      }
+      const bool skip_present = native ? !frame : (skip_gpu_draw() || skip_swap_present() ||
+          (GetActiveTargetFps() == 30 && !(generation_ & 1)));
       const bool in_gameplay_screen =
         rex_monitor::IsInGameplay() && (rex_monitor::GetCurrentScreenId() == SCREEN_GAMEPLAY);
     if (!in_gameplay_screen && ui_sniffer_ && rex::graphics::IsUiQuadSnifferActive()) {
@@ -1452,13 +1468,18 @@ class MetalCommandProcessor final : public CommandProcessor {
         return;
       }
       auto fetch = register_file_->GetTextureFetch(0);
-      id<MTLTexture> fb = GetTexture(fetch);
+      id<MTLTexture> fb = native ? frame : GetTexture(fetch);
       float uv_x = (fetch.size_2d.width > 0)
                        ? (float(fb_width) / float(fetch.size_2d.width + 1))
                        : 1.0f;
       float uv_y = (fetch.size_2d.height > 0)
                        ? (float(fb_height) / float(fetch.size_2d.height + 1))
                        : 1.0f;
+      if (native) {
+        uv_x = uv_y = 1.f;
+        fb_width = uint32_t(fb.width);
+        fb_height = uint32_t(fb.height);
+      }
       if (!pending_color_clears_.empty()) {
         FlushAllColorClears();
       }
@@ -1568,6 +1589,15 @@ class MetalCommandProcessor final : public CommandProcessor {
         }
       }
 
+      if (native) {
+        if (commands_) Submit(false);
+        ResetConstCache();
+        ++generation_;
+        if (!rex::IsAppBackgroundPaused() && provider_ && provider_->latest_presenter()) {
+          provider_->latest_presenter()->PublishGuestTexture(fb, fb_width, fb_height, 1, 1, nil);
+        }
+        return;
+      }
       id<MTLTexture> gamma_tex = GammaRampTexture();
       const bool bg_paused = rex::IsAppBackgroundPaused();
       id<MTLCommandBuffer> swap_cmd = Commands();
@@ -2868,6 +2898,10 @@ class MetalGraphicsSystem final : public GraphicsSystem {
       rex::SetBootError("Metal: newCommandQueue returned nil");
       return;
     }
+    {
+      std::lock_guard lock(g_native_mutex);
+      g_native_queue = queue_;
+    }
     auto prov = std::make_unique<MetalGraphicsProvider>(device_, queue_);
     metal_provider_ = prov.get();
     provider_ = std::move(prov);
@@ -2889,6 +2923,21 @@ class MetalGraphicsSystem final : public GraphicsSystem {
 
 std::unique_ptr<rex::graphics::GraphicsSystem> rex_ios_create_graphics_system() {
   return std::make_unique<rex_ios::MetalGraphicsSystem>();
+}
+id<MTLCommandQueue> PeggleNativeQueue() {
+  std::lock_guard lock(rex_ios::g_native_mutex);
+  return rex_ios::g_native_queue;
+}
+
+void PeggleCommitNative(id<MTLCommandBuffer> cmd, id<MTLTexture> frame, uint32_t draws) {
+  const auto token = rex_ios::PrepareTrackedMetalCmd(cmd);
+  [cmd commit];
+  rex_ios::MarkCommittedMetalCmd(cmd, token);
+  if (frame) {
+    std::lock_guard lock(rex_ios::g_native_mutex);
+    rex_ios::g_native_frame = frame;
+    rex_ios::g_perf_draws.store(draws, std::memory_order_relaxed);
+  }
 }
 
 RexIosPerfSnapshot rex_ios_get_perf_snapshot() {

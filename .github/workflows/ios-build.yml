@@ -86,6 +86,10 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DREXSDK_DIR="${{ steps.sdk.outputs.dir }}"
 
+          for source in native_renderer.cpp native_renderer_metal.mm native_d3d9_hooks.cpp rexvideo_metal.mm; do
+            grep -Fq "$source" build-ios/peggle2.xcodeproj/project.pbxproj
+          done
+
       - name: Build unsigned iOS app bundle
         run: |
           xcodebuild \
