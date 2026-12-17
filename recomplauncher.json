@@ -70,6 +70,17 @@
       "defaults": { "graphics_api": "0" }
     },
     {
+      "id": "power_mode",
+      "group": "Graphics",
+      "label": "Power Mode",
+      "help": "Eco limits presentation to 40 Hz while simulation stays at 60 Hz.",
+      "choices": [
+        { "label": "Balanced", "set": { "power_mode": "0" } },
+        { "label": "Eco (Cooler)", "set": { "power_mode": "1" } }
+      ],
+      "defaults": { "power_mode": "0" }
+    },
+    {
       "id": "target_fps",
       "group": "Graphics",
       "label": "Target FPS",

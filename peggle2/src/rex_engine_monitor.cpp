@@ -105,6 +105,7 @@ struct PageFingerprint {
   bool has_green_p2_pillar = false;
   bool has_adventure_sign = false;
   bool has_level_board = false;
+  bool has_results = false;
   bool operator==(const PageFingerprint&) const = default;
 };
 bool s_page_watch_active = false;
@@ -135,6 +136,15 @@ int8_t g_carousel_pending_dir = 0;
 uint64_t g_carousel_next_pulse_ms = 0;
 uint64_t g_carousel_next_scroll_ms = 0;
 int s_adv_world_idx = 0;
+int s_test_master_slots = 0;
+int s_test_slot = -1;
+bool ExtendedGrid() {
+  const auto count = g_has_synthetic_frame ? s_test_master_slots : peggle2::mm::MasterSlotCount();
+  return count ? count == 8 : peggle2::mm::IsModActive();
+}
+int s_next_card_choice = -1;
+bool s_next_card_click = false;
+uint64_t s_next_card_expiry = 0;
 int8_t s_level_idx = 0;
 int8_t s_master_row = 0;
 int8_t s_master_col = 0;
@@ -384,6 +394,7 @@ const char* ScreenIdToName(RexScreenId id) {
     case SCREEN_MASTER_SELECT:      return "MASTER SELECT";
     case SCREEN_MODAL_OK_POPUP:     return "MODAL OK";
     case SCREEN_PAUSE_MENU:         return "PAUSE MENU";
+    case SCREEN_RESULTS:            return "RESULTS";
     case SCREEN_HELP_OPTIONS:       return "HELP & OPTIONS";
     case SCREEN_MULTIPLAYER_MENU:   return "MULTIPLAYER";
     case SCREEN_SETTINGS_SUBMENU:   return "SETTINGS";
@@ -549,13 +560,11 @@ RexCandidateButton MakeScoredBoxLocked(float x0, float y0, float x1, float y1, i
 void UpdateScreenWatcherFrameLocked(uint64_t now_ms) {
   if (g_has_synthetic_snap || g_has_synthetic_frame) return;
 
-  rex::ui::Presenter::ScreenWatcherFrame new_frame;
-  if (!rex::ui::Presenter::GetLatestScreenWatcherFrame(new_frame, g_sw_curr_frame.sequence)) {
+  // Reuse both pixel buffers. The SDK leaves the destination untouched on a miss.
+  if (!rex::ui::Presenter::GetLatestScreenWatcherFrame(g_sw_prev_frame, g_sw_curr_frame.sequence)) {
     return;
   }
-
-  g_sw_prev_frame = std::move(g_sw_curr_frame);
-  g_sw_curr_frame = std::move(new_frame);
+  std::swap(g_sw_prev_frame, g_sw_curr_frame);
   g_sw_status.last_frame_seq = g_sw_curr_frame.sequence;
   g_sw_status.last_update_ms = now_ms;
   g_sw_status.has_pixel_frame = !g_sw_curr_frame.pixels.empty();
@@ -658,14 +667,14 @@ constexpr CanonicalBoxSpec kLevelSelectBoxes[] = {
 constexpr CanonicalBoxSpec kAdventurePeggleInstituteBoxes[] = {
   {0.165f, 0.445f, 0.278f, 0.705f,  0,  0, kCandNavigable, "ADV_LEVELS"},
   {0.285f, 0.445f, 0.402f, 0.705f,  0,  1, kCandNavigable, "ADV_TRIALS"},
-  {0.580f, 0.340f, 0.960f, 0.740f, -1, -1, kCandCarouselScrollRight, "ADV_NEXT_WORLD"},
+  {0.580f, 0.340f, 0.770f, 0.740f, -1, -1, kCandCarouselScrollRight, "ADV_NEXT_WORLD"},
 };
 
 constexpr CanonicalBoxSpec kAdventureBoxes[] = {
   {0.010f, 0.340f, 0.155f, 0.740f, -1, -1, kCandCarouselScrollLeft, "ADV_PREV_WORLD"},
   {0.228f, 0.445f, 0.342f, 0.705f,  0,  0, kCandNavigable, "ADV_LEVELS"},
   {0.348f, 0.445f, 0.462f, 0.705f,  0,  1, kCandNavigable, "ADV_TRIALS"},
-  {0.580f, 0.340f, 0.960f, 0.740f, -1, -1, kCandCarouselScrollRight, "ADV_NEXT_WORLD"},
+  {0.580f, 0.340f, 0.770f, 0.740f, -1, -1, kCandCarouselScrollRight, "ADV_NEXT_WORLD"},
 };
 
 constexpr CanonicalBoxSpec kAdventureCelestialBoxes[] = {
@@ -760,6 +769,12 @@ int DetectHighlightIndexLocked(RexScreenId screen_id) {
   }
 
   if (screen_id == SCREEN_MASTER_SELECT) {
+    const int slot = g_has_synthetic_frame ? s_test_slot : peggle2::mm::SelectedMasterSlot();
+    if (slot >= 0 && slot < (ExtendedGrid() ? 8 : 6)) {
+      s_master_row = slot >= 5;
+      s_master_col = slot < 5 ? slot : (ExtendedGrid() ? slot - 4 : 2);
+      return FindNavCandidateByGridLocked(s_master_row, s_master_col);
+    }
     auto score_master = [](const RexCandidateButton& c) -> float {
       if (c.row == 0) {
         const float top_exp =
@@ -767,6 +782,9 @@ int DetectHighlightIndexLocked(RexScreenId screen_id) {
         const float bot_exp =
             SampleNonPanelBlueFracLocked(c.x0 + 0.01f, 0.570f, c.x1 - 0.01f, 0.588f, true);
         return (top_exp >= 0.04f) ? 0.5f * (top_exp + bot_exp) : bot_exp;
+      }
+      if (ExtendedGrid()) {
+        return SampleNonPanelBlueFracLocked(c.x0 + 0.01f, 0.783f, c.x1 - 0.01f, 0.802f, true);
       }
       return SampleNonPanelBlueFracLocked(c.x0 + 0.01f, 0.798f, c.x1 - 0.01f, 0.814f, true);
     };
@@ -809,6 +827,10 @@ int DetectHighlightIndexLocked(RexScreenId screen_id) {
   }
 
   if (screen_id == SCREEN_ADVENTURE_CAROUSEL) {
+    for (size_t i = 0; i < g_sw_candidates.size(); ++i) {
+      const auto& c = g_sw_candidates[i];
+      if (c.col >= 2 && c.gold_frac > 0.18f) return int(i);
+    }
     int idx0 = -1, idx1 = -1;
     float g0 = 0.0f, g1 = 0.0f;
     RegionColorStats top0{}, bot0{}, top1{}, bot1{};
@@ -902,6 +924,11 @@ void SetLockedScreenLocked(RexScreenId next_screen) {
   if (next_screen == s_current_screen) return;
   const RexScreenId prev_locked = s_current_screen;
   s_current_screen = next_screen;
+  peggle2::mm::RequestMasterSlot(-1);
+  g_sw_status.has_target = false;
+  g_pending_click_until_ms = 0;
+  s_next_card_choice = -1;
+  g_last_servo = {};
   if (next_screen != SCREEN_MODAL_OK_POPUP) {
     s_modal_is_yesno = false;
   }
@@ -1027,6 +1054,13 @@ PageFingerprint ComputePageFingerprintLocked() {
                      (bar_sel_wide.green_frac >= 0.01f || bar_sel_wide.ui_frac() >= 0.08f ||
                       bar_sel_wide.avg_g > bar_sel_wide.avg_r + 8.0f);
   fp.has_bottom_bar = fp.has_teal_strip || fp.has_back_pill;
+  if (!fp.has_bottom_bar) {
+    const auto back = SampleRegionColorsLocked(0.355f, 0.875f, 0.397f, 0.937f);
+    const auto next = SampleRegionColorsLocked(0.754f, 0.875f, 0.793f, 0.937f);
+    fp.has_results = back.red_frac > 0.10f && next.green_frac > 0.10f &&
+        SampleRegionColorsLocked(0.405f, 0.89f, 0.50f, 0.93f).blue_frac > 0.45f &&
+        SampleRegionColorsLocked(0.65f, 0.89f, 0.75f, 0.93f).blue_frac > 0.45f;
+  }
 
   const RegionColorStats modal_body = SampleRegionColorsLocked(0.32f, 0.28f, 0.68f, 0.72f);
   fp.is_bottom_bar_dimmed =
@@ -1045,6 +1079,11 @@ PageFingerprint ComputePageFingerprintLocked() {
   fp.has_adventure_sign =
       ((tl.avg_b < 115.0f) && (tl.avg_r > tl.avg_b)) ||
       (fp.has_bottom_bar && (tl_adv.gold_frac >= 0.025f));
+  // The two title ribbons survive different world art and locked cards.
+  const auto ribbon = SampleRegionColorsLocked(0.26f, 0.365f, 0.46f, 0.413f);
+  const auto next = SampleRegionColorsLocked(0.80f, 0.38f, 0.99f, 0.42f);
+  if (fp.has_bottom_bar && ribbon.avg_luma < 115 && next.avg_luma < 120 &&
+      ribbon.avg_r > ribbon.avg_b && next.avg_r > next.avg_b) fp.has_adventure_sign = true;
 
   const RegionColorStats obj_box = SampleRegionColorsLocked(0.45f, 0.43f, 0.74f, 0.74f);
   fp.has_level_board =
@@ -1052,6 +1091,11 @@ PageFingerprint ComputePageFingerprintLocked() {
       (obj_box.avg_g >= 65.0f && obj_box.avg_g <= 125.0f) &&
       (obj_box.avg_b >= 90.0f && obj_box.avg_b <= 155.0f) &&
       (tl.avg_b > 155.0f);
+  // Level maps have a dark objective panel and a fixed green A badge,
+  // even when the sky and level thumbnails change after victory.
+  const auto badge = SampleRegionColorsLocked(0.693f, 0.645f, 0.733f, 0.730f);
+  if (fp.has_bottom_bar && badge.green_frac > 0.25f && obj_box.avg_luma < 140 &&
+      obj_box.avg_b > obj_box.avg_r + 20 && tl.avg_b > 150) fp.has_level_board = true;
   return fp;
 }
 
@@ -1327,6 +1371,7 @@ RexScreenId ClassifyPageFromPixelsLocked(const PageFingerprint& fp) {
         g_gameplay_tick_count.load(std::memory_order_relaxed) > s_paused_turret_tick_count + 2))) {
     return SCREEN_GAMEPLAY;
   }
+  if (fp.has_results) return SCREEN_RESULTS;
   if (DetectModalDialogLocked() != 0) {
     return SCREEN_MODAL_OK_POPUP;
   }
@@ -1339,10 +1384,13 @@ RexScreenId ClassifyPageFromPixelsLocked(const PageFingerprint& fp) {
           s_pending_action_mask != 0)) {
       return SCREEN_HELP_OPTIONS;
     }
-    if (LooksLikeTitleScreenLocked()) {
+    if (LooksLikeTitleScreenLocked() &&
+        (s_current_screen == SCREEN_TITLE || LooksLikeTitleSelfHealLocked())) {
       return SCREEN_TITLE;
     }
-    if ((s_current_screen == SCREEN_GAMEPLAY || s_current_screen == SCREEN_PAUSE_MENU ||
+    // A bright board can match all four pause-row colour probes between
+    // turret ticks. Gameplay enters Pause via the Start/escape paths below.
+    if ((s_current_screen == SCREEN_PAUSE_MENU ||
          (s_current_screen == SCREEN_HELP_OPTIONS && s_help_parent_screen == SCREEN_PAUSE_MENU)) &&
         HasPauseMenuStackLocked()) {
       return SCREEN_PAUSE_MENU;
@@ -1395,9 +1443,10 @@ void AppendDynamicAdventureBoxesLocked() {
   // Mountain Highs as Peggle Institute and shifting LEVELS onto Berg's card / TRIALS onto LEVELS.
   const RegionColorStats inst_probe = SampleRegionColorsLocked(0.170f, 0.470f, 0.220f, 0.670f);
   const float blue_or_gold_ratio = inst_probe.gold_frac + inst_probe.btn_blue_frac;
-  const RegionColorStats right_card = SampleRegionColorsLocked(0.60f, 0.45f, 0.92f, 0.70f);
-  const bool no_right_card =
-      (right_card.ui_frac() < 0.08f && right_card.modal_blue_frac < 0.10f);
+  const auto right_card = SampleRegionColorsLocked(0.79f, 0.50f, 0.86f, 0.63f);
+  const auto right_title = SampleRegionColorsLocked(0.80f, 0.38f, 0.99f, 0.42f);
+  const bool no_right_card = right_card.btn_blue_frac + right_card.gold_frac < 0.20f &&
+                             right_title.avg_luma > 125;
 
   bool is_peggle_institute = (s_adv_world_idx == 0);
   if (blue_or_gold_ratio > 0.45f) {
@@ -1412,11 +1461,18 @@ void AppendDynamicAdventureBoxesLocked() {
   if (is_peggle_institute) {
     AppendCanonicalBoxesLocked(kAdventurePeggleInstituteBoxes,
                                std::size(kAdventurePeggleInstituteBoxes));
-  } else if (no_right_card || s_adv_world_idx >= max_world_idx) {
+  } else if (no_right_card) {
     s_adv_world_idx = max_world_idx;
     AppendCanonicalBoxesLocked(kAdventureCelestialBoxes, std::size(kAdventureCelestialBoxes));
   } else {
     AppendCanonicalBoxesLocked(kAdventureBoxes, std::size(kAdventureBoxes));
+  }
+  if (!no_right_card) {
+    static constexpr CanonicalBoxSpec right[] = {
+        {0.770f, 0.460f, 0.875f, 0.680f, 0, 2, kCandNavigable, "ADV_NEXT_LEVELS"},
+        {0.885f, 0.460f, 0.990f, 0.680f, 0, 3, kCandNavigable, "ADV_NEXT_TRIALS"},
+    };
+    AppendCanonicalBoxesLocked(right, std::size(right));
   }
 }
 
@@ -1813,13 +1869,47 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
     }
 
     // 2. Emit hitboxes strictly for the locked active screen (ZERO layout flicker on mouse move).
+    // Reconcile stable menu frames even without an input edge (results, Back,
+    // controller navigation). A live board takes priority over all menu art.
+    if (gameplay_ticking && !IsPauseOverlayTreeLocked()) {
+      SetLockedScreenLocked(SCREEN_GAMEPLAY);
+    } else if (!gameplay_ticking && settled && curr_fp.has_results && !s_transition_pending) {
+      SetLockedScreenLocked(SCREEN_RESULTS);
+    } else if (!gameplay_ticking && settled && !s_transition_pending &&
+               curr_fp.has_bottom_bar && !s_fp_change_streak &&
+               s_current_screen != SCREEN_BOOT && s_current_screen != SCREEN_MODAL_OK_POPUP) {
+      if (curr_fp.has_level_board && !curr_fp.has_costume_btn) {
+        SetLockedScreenLocked(SCREEN_LEVEL_SELECT);
+      } else if (curr_fp.has_adventure_sign && !curr_fp.has_costume_btn) {
+        SetLockedScreenLocked(SCREEN_ADVENTURE_CAROUSEL);
+      } else if ((s_current_screen == SCREEN_GAMEPLAY && curr_fp.has_bottom_bar) ||
+                 s_current_screen == SCREEN_PAUSE_MENU ||
+                 s_current_screen == SCREEN_UNKNOWN || s_current_screen == SCREEN_TITLE) {
+        const auto page = ClassifyPageFromPixelsLocked(curr_fp);
+        if (page != SCREEN_UNKNOWN) SetLockedScreenLocked(page);
+      }
+    }
     g_sw_status.screen_id = s_current_screen;
     std::snprintf(g_sw_status.screen_name, sizeof(g_sw_status.screen_name), "%s",
                   (s_current_screen == SCREEN_MODAL_OK_POPUP && s_modal_is_yesno)
                       ? "MODAL YES/NO"
                       : ScreenIdToName(s_current_screen));
 
-    switch (s_current_screen) {
+    const bool needs_footer = s_current_screen == SCREEN_MAIN_MENU ||
+        s_current_screen == SCREEN_ADVENTURE_CAROUSEL || s_current_screen == SCREEN_LEVEL_SELECT ||
+        s_current_screen == SCREEN_MASTER_SELECT;
+    g_sw_status.in_transition = s_current_screen != SCREEN_GAMEPLAY &&
+        (s_transition_pending || !settled || (needs_footer && !curr_fp.has_bottom_bar) ||
+         (s_current_screen == SCREEN_RESULTS && !curr_fp.has_results) ||
+         (s_fp_change_streak && curr_fp.has_bottom_bar != s_fp_baseline.has_bottom_bar));
+    if (g_sw_status.in_transition || s_current_screen == SCREEN_GAMEPLAY) {
+      g_sw_status.has_target = false;
+      g_sw_status.aligned = false;
+      g_sw_prev_pulse_valid = false;
+      g_pending_click_until_ms = 0;
+      g_last_servo = {};
+    }
+    if (!g_sw_status.in_transition) switch (s_current_screen) {
       case SCREEN_TITLE:
         if (LooksLikeTitleScreenLocked()) {
           AppendCanonicalBoxesLocked(kTitleBoxes, std::size(kTitleBoxes));
@@ -1878,13 +1968,16 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
         break;
       }
       case SCREEN_MASTER_SELECT:
-        AppendCanonicalBoxesLocked(kMasterSelectBoxes, std::size(kMasterSelectBoxes));
-        if (peggle2::mm::IsModActive()) {
-          static constexpr CanonicalBoxSpec kExtraMasterBoxes[] = {
-            {0.462f, 0.600f, 0.552f, 0.790f, 1, 1, kCandNavigable, "MASTER_5 (Windy)"},
-            {0.686f, 0.600f, 0.776f, 0.790f, 1, 3, kCandNavigable, "MASTER_6 (Jimmy)"},
+        if (ExtendedGrid()) {
+          static constexpr CanonicalBoxSpec bottom[] = {
+              {0.410f, 0.595f, 0.506f, 0.790f, 1, 1, kCandNavigable, "MASTER_5 (Windy)"},
+              {0.522f, 0.595f, 0.618f, 0.790f, 1, 2, kCandNavigable, "MASTER_6 (Jimmy)"},
+              {0.634f, 0.595f, 0.730f, 0.790f, 1, 3, kCandNavigable, "MASTER_RANDOM"},
           };
-          AppendCanonicalBoxesLocked(kExtraMasterBoxes, std::size(kExtraMasterBoxes));
+          AppendCanonicalBoxesLocked(kMasterSelectBoxes, 5);
+          AppendCanonicalBoxesLocked(bottom, std::size(bottom));
+        } else {
+          AppendCanonicalBoxesLocked(kMasterSelectBoxes, std::size(kMasterSelectBoxes));
         }
         AppendFooterBoxesLocked(true);
         break;
@@ -1906,6 +1999,12 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
           AppendCanonicalBoxesLocked(kModalOkBoxes, std::size(kModalOkBoxes));
         }
         break;
+      case SCREEN_RESULTS:
+        g_sw_candidates.push_back(MakeScoredBoxLocked(
+            0.35f, 0.87f, 0.52f, 0.95f, -1, -1, kCandBackBtn, "RETRY (B)"));
+        g_sw_candidates.push_back(MakeScoredBoxLocked(
+            0.635f, 0.87f, 0.805f, 0.95f, -1, -1, kCandImmediateA, "NEXT (A)"));
+        break;
       case SCREEN_PAUSE_MENU:
         AppendCanonicalBoxesLocked(kPauseMenuBoxes, std::size(kPauseMenuBoxes));
         break;
@@ -1915,7 +2014,7 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
         break;
     }
 
-    const int best_hl_idx = DetectHighlightIndexLocked(s_current_screen);
+    const int best_hl_idx = g_sw_candidates.empty() ? -1 : DetectHighlightIndexLocked(s_current_screen);
     if (best_hl_idx >= 0) {
       const auto& hl = g_sw_candidates[size_t(best_hl_idx)];
       g_sw_status.has_highlight = true;
@@ -2219,6 +2318,9 @@ void InjectSyntheticFrameForTest(const uint8_t* pixels_rgbl, uint32_t width, uin
 void ClearTestState() {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_has_synthetic_snap = false;
+  s_test_master_slots = 0;
+  s_test_slot = -1;
+  s_next_card_choice = -1;
   g_has_synthetic_frame = false;
   g_synthetic_snap = {};
   g_last_gpu_snap = {};
@@ -2293,6 +2395,12 @@ void ClearTestState() {
   g_audit_last_seq = ~0ull;
   g_audit_last_screen = SCREEN_UNKNOWN;
   g_audit_last_target.clear();
+}
+
+void SetMasterSlotForTest(int count, int slot) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  s_test_master_slots = count;
+  s_test_slot = slot;
 }
 
 void SetScreenForTest(RexScreenId screen_id) {
@@ -2426,9 +2534,8 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
   g_sw_last_cursor_u = norm_x;
   g_sw_last_cursor_v = norm_y;
   g_sw_has_cursor_pos = true;
-  UpdateScreenWatcherFrameLocked(now_ms);
+  RefreshCandidatesIfStaleLocked(now_ms);
   SampleCursorRgbLocked(norm_x, norm_y);
-  BuildAndScoreCandidatesLocked(gpu, now_ms, true);
   const bool frame_fresh =
       HasActivePixelFrameLocked() &&
       (g_has_synthetic_frame || g_sw_status.last_update_ms == 0 ||
@@ -2436,8 +2543,8 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
        (now_ms - g_sw_status.last_update_ms) <= 1000ull);
   const bool transition_blocking =
       s_transition_pending && (now_ms < s_transition_settle_ms + 300ull);
-  const bool input_blocked =
-      transition_blocking || (frame_fresh && IsFullScreenFadeLocked());
+  const bool input_blocked = transition_blocking || g_sw_status.in_transition ||
+      (HasActivePixelFrameLocked() && !frame_fresh);
   const bool allow_hover_eff = allow_hover_servo && !input_blocked;
   const bool click_eff = click_trigger && !input_blocked;
 
@@ -2445,6 +2552,10 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
 
   if (input_blocked) {
     g_pending_click_until_ms = 0;
+    peggle2::mm::RequestMasterSlot(-1);
+    out.suppress_navigation = true;
+    g_last_servo = out;
+    return out;
   } else if (click_eff) {
     g_pending_click_until_ms = now_ms + (is_touch_tap ? 1800 : 1800);
     g_pending_click_x = norm_x;
@@ -2453,7 +2564,7 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
              std::hypotf(norm_x - g_pending_click_x, norm_y - g_pending_click_y) > 0.04f) {
     g_pending_click_until_ms = 0;
   }
-  const bool pending_click = !input_blocked && (now_ms <= g_pending_click_until_ms);
+  bool pending_click = !input_blocked && (now_ms <= g_pending_click_until_ms);
   const float qx = pending_click ? g_pending_click_x : norm_x;
   const float qy = pending_click ? g_pending_click_y : norm_y;
 
@@ -2471,6 +2582,25 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
     }
   }
 
+  if (s_next_card_choice >= 0) {
+    const bool same_card = tgt_idx >= 0 && g_sw_candidates[tgt_idx].col == s_next_card_choice + 2;
+    if (!click_eff && now_ms < s_next_card_expiry && s_current_screen == SCREEN_ADVENTURE_CAROUSEL &&
+        (same_card || s_next_card_click)) {
+      if (g_carousel_pending_steps) {
+        if (now_ms < g_carousel_next_pulse_ms) return {};
+        g_carousel_pending_steps = 0;
+        out.buttons_or_mask = 0x0008;
+        return out;
+      }
+      if (now_ms < g_carousel_next_scroll_ms) return {};
+      tgt_idx = FindNavCandidateByGridLocked(0, s_next_card_choice);
+      pending_click = s_next_card_click;
+      g_pending_click_until_ms = pending_click ? s_next_card_expiry : 0;
+      if (pending_click && g_sw_status.hl_col == s_next_card_choice) s_next_card_choice = -1;
+    } else {
+      s_next_card_choice = -1;
+    }
+  }
   g_sw_status.has_target = false;
   g_sw_status.target_u = -1.0f;
   g_sw_status.target_v = -1.0f;
@@ -2528,6 +2658,21 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
   }
 
   const auto& tgt = g_sw_candidates[size_t(tgt_idx)];
+  if (g_sw_status.screen_id == SCREEN_ADVENTURE_CAROUSEL && tgt.col >= 2 &&
+      g_sw_status.hl_col < 2) {
+    if (click_eff || (allow_hover_eff && now_ms >= g_carousel_next_scroll_ms)) {
+      s_next_card_choice = tgt.col - 2;
+      s_next_card_click = click_eff;
+      s_next_card_expiry = click_eff ? now_ms + 1800 : ~uint64_t{0};
+      g_carousel_pending_steps = g_sw_status.hl_col == 0 ? 1 : 0;
+      g_carousel_pending_dir = 1;
+      g_carousel_next_pulse_ms = now_ms + 100;
+      g_carousel_next_scroll_ms = now_ms + 650;
+      out.buttons_or_mask = 0x0008;
+      g_pending_click_until_ms = 0;
+    }
+    return out;
+  }
 
   // Direct footer / modal / shoulder buttons (BACK B, CHANGE COSTUME Y, SELECT A, RB, PLAY_PREVIEW / OK_BTN A).
   if (tgt.flags & kCandBackBtn) {
@@ -2746,15 +2891,7 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
     } else if (g_sw_status.screen_id == SCREEN_PAUSE_MENU) {
       axis = 2;  // Strictly vertical across PAUSE_RESUME..PAUSE_QUIT (rows 0..3)
     } else if (g_sw_status.screen_id == SCREEN_MASTER_SELECT) {
-      if (peggle2::mm::IsModActive()) {
-        if (g_sw_status.hl_row == 1 && tgt.row == 0) {
-          axis = 2;
-        } else if (g_sw_status.hl_row == 0 && tgt.row == 1) {
-          axis = (g_sw_status.hl_col >= 1 && g_sw_status.hl_col <= 3) ? 2 : 1;
-        } else {
-          axis = 1;
-        }
-      } else {
+      if (!ExtendedGrid()) {
         if (g_sw_status.hl_row == 1 && tgt.row == 0) {
           axis = 2;  // Exit MASTER_RANDOM upward onto Row 0 (col 2)
         } else if (g_sw_status.hl_row == 0 && tgt.row == 0) {
@@ -2814,18 +2951,25 @@ RexMonitorServoOutput StepMenuFocusServoLocked(const RexGpuUiMonitorSnapshotMirr
       else if (dpad == 0x0001) s_pause_row = std::max<int8_t>(0, g_sw_status.hl_row - 1);
       g_sw_stepped_row = s_pause_row;
     } else if (g_sw_status.screen_id == SCREEN_MASTER_SELECT) {
-      if (dpad == 0x0008 && g_sw_status.hl_row == 0) {
-        s_master_row = 0;
-        s_master_col = std::min<int8_t>(4, g_sw_status.hl_col + 1);
-      } else if (dpad == 0x0004 && g_sw_status.hl_row == 0) {
-        s_master_row = 0;
-        s_master_col = std::max<int8_t>(0, g_sw_status.hl_col - 1);
-      } else if (dpad == 0x0002 && g_sw_status.hl_row == 0) {
-        s_master_row = 1;
-        s_master_col = 2;
-      } else if (dpad == 0x0001 && g_sw_status.hl_row == 1) {
-        s_master_row = 0;
-        s_master_col = 2;
+      if (ExtendedGrid()) {
+        // Use an accepted direction to enter the game's focus handler.
+        // The handler validates and consumes the exact visual slot.
+        // The guest accepts Up only from the last button (Random).
+        // Windy and Jimmy are ordinary masters even on the lower row.
+        dpad = g_sw_status.hl_row && g_sw_status.hl_col == 3 ? 0x0001 : 0x0002;
+        if (!g_has_synthetic_frame) peggle2::mm::RequestMasterSlot(tgt_idx);
+      }
+      s_master_row = g_sw_status.hl_row;
+      s_master_col = g_sw_status.hl_col;
+      if (ExtendedGrid()) {
+        s_master_row = tgt_idx >= 5;
+        s_master_col = s_master_row ? tgt_idx - 4 : tgt_idx;
+      } else if (dpad == 0x0008 || dpad == 0x0004) {
+        const int inset = s_master_row ? 1 : 0;
+        s_master_col = std::clamp(int(s_master_col) + (dpad == 0x0008 ? 1 : -1), inset, 4 - inset);
+      } else {
+        s_master_row = dpad == 0x0002;
+        if (!ExtendedGrid()) s_master_col = 2;
       }
       g_sw_stepped_row = s_master_row;
       g_sw_stepped_col = s_master_col;

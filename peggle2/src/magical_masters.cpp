@@ -50,6 +50,8 @@ REX_FUNC(__imp__sub_821B23D8);  // MultiBall::GetRtClass
 REX_FUNC(__imp__sub_821B4148);  // MultiBall::Factory
 REX_FUNC(__imp__sub_821B24B0);  // MultiBall::DeclareSymbols
 REX_FUNC(__imp__sub_821F8AB0);  // SingleplayerMasterSelectScene::PlaceButtons
+REX_FUNC(__imp__sub_82261E60);  // Refresh selected master, including Random
+REX_FUNC(__imp__sub_82261DB8);  // Select button and update its PopAnim, costume and model
 REX_FUNC(__imp__sub_821F8390);  // MasterSelect costume PopAnim state setup
 REX_FUNC(__imp__sub_821F95A0);  // MasterSelect costume picture hide
 REX_FUNC(__imp__sub_821F9618);  // MasterSelect costume picture show
@@ -130,6 +132,9 @@ namespace {
 
 std::atomic<bool> g_mod_configured{false};
 std::atomic<bool> g_ps4_content_detected{false};
+std::atomic<int> g_master_slot{-1};
+std::atomic<int> g_requested_slot{-1};
+std::atomic<uint32_t> g_master_slots{0};
 std::atomic<int> g_six_costumes_detected{-1};  // -1 unknown, 0 no, 1 yes
 std::atomic<uint32_t> g_windy_vtable_ea{0};
 std::atomic<uint64_t> g_texture_writes{0};
@@ -2191,6 +2196,10 @@ bool IsModActive() {
   return g_mod_configured.load(std::memory_order_acquire) &&
          g_ps4_content_detected.load(std::memory_order_acquire);
 }
+int SelectedMasterSlot() { return g_master_slot.load(std::memory_order_relaxed); }
+void RequestMasterSlot(int slot) { g_requested_slot.store(slot, std::memory_order_relaxed); }
+uint32_t MasterSlotCount() { return g_master_slots.load(std::memory_order_relaxed); }
+
 bool HasSixCostumes() { return g_six_costumes_detected.load(std::memory_order_acquire) == 1; }
 uint32_t GetMasterCount() {
   auto* rt = rex::Runtime::instance();
@@ -2287,6 +2296,35 @@ REX_HOOK_RAW(sub_821B24B0) {
   peggle2::mm::DeclareProperties(g, builder, type, 0, false, peggle2::mm::jimmy::kProperties);
 }
 
+// Redirect only the mouse-generated navigation event. The 360 controller
+// normally routes Down to Random and ignores horizontal moves on row two.
+REX_HOOK_RAW(sub_82261DB8) {
+  const Guest g{ctx, base};
+  const int requested = peggle2::mm::g_requested_slot.exchange(-1);
+  if (requested >= 0 && Guest::Plausible(ctx.r3.u32)) {
+    const uint32_t scene = g.u32(ctx.r3.u32 + 132);
+    if (Guest::Plausible(scene)) {
+      const uint32_t count = g.u32(scene + peggle2::mm::ui_ext::kSceneButtons);
+      if (count == 8 && requested < 8) ctx.r4.u64 = uint32_t(requested);
+    }
+  }
+  __imp__sub_82261DB8(ctx, base);
+}
+
+// Read the selected button from the model. The argument may already be
+// the randomly chosen character, which is different from the Random card.
+REX_HOOK_RAW(sub_82261E60) {
+  const Guest g{ctx, base};
+  if (Guest::Plausible(ctx.r3.u32)) {
+    const uint32_t model = g.u32(ctx.r3.u32 + 24);
+    if (Guest::Plausible(model)) {
+      const auto slot = g.u32(model + 64);
+      peggle2::mm::g_master_slot.store(slot < 8 ? int(slot) : -1);
+    }
+  }
+  __imp__sub_82261E60(ctx, base);
+}
+
 // 5. SingleplayerMasterSelectScene::PlaceButtons: place row 2 when >6 buttons.
 REX_HOOK_RAW(sub_821F8AB0) {
   const bool active =
@@ -2320,6 +2358,12 @@ REX_HOOK_RAW(sub_821F8AB0) {
     }
   }
   __imp__sub_821F8AB0(ctx, base);
+  if (Guest::Plausible(self)) {
+    const Guest g{ctx, base};
+    // Layout runs every frame, including between an input pulse and the
+    // corresponding controller update. Only publish the layout here.
+    peggle2::mm::g_master_slots.store(g.u32(self + peggle2::mm::ui_ext::kSceneButtons));
+  }
 }
 
 // 6. Master Select costume animation state setup (6 costumes in 32-bit state machine).

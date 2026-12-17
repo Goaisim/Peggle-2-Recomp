@@ -43,6 +43,7 @@
 #include <pthread/qos.h>
 #endif
 #endif
+#include "background_qos.h"
 
 namespace peggle2::hd {
 namespace {
@@ -851,6 +852,7 @@ bool HdTexturePack::DecodeEntryFromMappedPack(const PackEntry& entry, uint32_t c
 }
 
 void HdTexturePack::WorkerLoop() {
+  ConfigureBackgroundThread();
 #if REX_PLATFORM_IOS
   pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif

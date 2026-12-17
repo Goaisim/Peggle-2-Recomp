@@ -56,6 +56,7 @@ enum RexScreenId : uint8_t {
   SCREEN_MP_LOCAL_DUEL = 14,
   SCREEN_MP_LOCAL_LOBBY = SCREEN_MP_LOCAL_DUEL,
   SCREEN_MP_MODE_SELECT = 15,
+  SCREEN_RESULTS = 16,
   SCREEN_MODAL_YES_NO = SCREEN_MODAL_OK_POPUP,
   SCREEN_SETTINGS_MENU = SCREEN_SETTINGS_SUBMENU,
 };
@@ -117,6 +118,7 @@ struct RexScreenWatcherStatus {
 
 struct RexMonitorServoOutput {
   uint16_t buttons_or_mask;
+  bool suppress_navigation;
   bool has_target;
   bool has_highlight;
   bool aligned;
@@ -155,6 +157,7 @@ void InjectSyntheticFrameForTest(const uint8_t* pixels_rgbl, uint32_t width, uin
                                  uint64_t seq = 1);
 void ClearTestState();
 void SetScreenForTest(RexScreenId screen_id);
+void SetMasterSlotForTest(int count, int slot);
 RexScreenId GetCurrentScreenId();
 void NotifyHostDpadSent(uint16_t dpad_mask);
 void NotifyMenuActionInput(uint16_t action_mask, uint64_t now_ms);

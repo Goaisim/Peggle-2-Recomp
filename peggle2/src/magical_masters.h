@@ -13,6 +13,9 @@ bool IsModConfigured();
 
 // True if Magical Masters overlay is configured AND PS4 content is active in the archive.
 bool IsModActive();
+int SelectedMasterSlot();
+void RequestMasterSlot(int slot);
+uint32_t MasterSlotCount();
 bool HasSixCostumes();
 uint32_t GetMasterCount();
 uint32_t GetLobbyButtonCount();

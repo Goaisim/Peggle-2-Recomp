@@ -20,6 +20,13 @@
 #include <rex/ui/presenter.h>
 
 #include "hd_texture_pack.h"
+#include "rex_engine_monitor.h"
+
+extern "C" uint32_t GetActiveTargetFps();
+static std::atomic<unsigned> s_submitted_ui_draws{0};
+extern "C" unsigned TakeNativeUiDrawCount() {
+  return s_submitted_ui_draws.exchange(0, std::memory_order_relaxed);
+}
 
 namespace peggle2::native_renderer {
 
@@ -1400,7 +1407,11 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
   frame_uploaded_const_bytes_ = 0;
   frame_cpu_ns_ = 0;
   queued_draws_.clear();
-  resolved_surface_jobs_.clear();
+  resolved_job_count_ = 0;
+  queued_draws_.reserve(512);
+  staging_vb_.reserve(512 * 1024);
+  staging_ib_.reserve(128 * 1024);
+  staging_consts_.reserve(512 * (sizeof(Pass1VSConst) + sizeof(Pass1PSConst)));
   for (auto& s : ui_surfaces_) {
     s.draws.clear();
     s.source = 0;
@@ -1516,6 +1527,41 @@ bool NativeRenderer::EnqueueAuxDraw(std::vector<QueuedDraw>& dst_list, const UIV
   qd.guest_color_mask = guest_color_mask;
   qd.viewport = current_viewport_;
   qd.scissor = current_scissor_;
+  // Only concatenate complete, contiguous triangle lists in submission order.
+  if (!dst_list.empty()) {
+    auto& prev = dst_list.back();
+    if (prev.indexed == indexed && prev.indices_32bit == indices_32bit &&
+        prev.vb_offset + prev.vertex_count * sizeof(UIVertex) == vb_align &&
+        (indexed ? (prev.index_count % 3 == 0 && index_count % 3 == 0 &&
+                    prev.ib_offset + prev.index_count * (indices_32bit ? 4u : 2u) == ib_offset &&
+                    (indices_32bit || prev.vertex_count + vertex_count <= 65536))
+                 : (prev.vertex_count % 3 == 0 && vertex_count % 3 == 0)) &&
+        prev.albedo_tex == qd.albedo_tex && prev.ui_blend == blend &&
+        prev.clamp_uv == clamp_uv && prev.force_point_sampler == force_point_sampler &&
+        prev.guest_blend_control == guest_blend_control && prev.guest_color_mask == guest_color_mask &&
+        std::memcmp(&prev.viewport, &qd.viewport, sizeof(qd.viewport)) == 0 &&
+        std::memcmp(&prev.scissor, &qd.scissor, sizeof(qd.scissor)) == 0 &&
+        std::memcmp(staging_consts_.data() + prev.vs_const_offset, &vs_const, sizeof(vs_const)) == 0 &&
+        std::memcmp(staging_consts_.data() + prev.ps_const_offset, &ps_const, sizeof(ps_const)) == 0) {
+      if (indexed) {
+        auto rebase = [&]<typename Index>() {
+          for (uint32_t i = 0; i < index_count; ++i) {
+            auto* p = staging_ib_.data() + ib_offset + i * sizeof(Index);
+            Index v;
+            std::memcpy(&v, p, sizeof(v));
+            v = static_cast<Index>(v + prev.vertex_count);
+            std::memcpy(p, &v, sizeof(v));
+          }
+        };
+        if (indices_32bit) rebase.operator()<uint32_t>();
+        else rebase.operator()<uint16_t>();
+        prev.index_count += index_count;
+      }
+      prev.vertex_count += vertex_count;
+      staging_consts_.resize(vs_off);
+      return true;
+    }
+  }
   dst_list.push_back(qd);
   return true;
 }
@@ -1627,18 +1673,19 @@ void NativeRenderer::CaptureUISurface(uint32_t target, uint32_t phys_base, uint3
     if (!rt.color_tex || !rt.depth_tex) return;
   }
 
-  ResolvedSurfaceJob job{};
+  if (resolved_job_count_ == resolved_surface_jobs_.size()) resolved_surface_jobs_.emplace_back();
+  auto& job = resolved_surface_jobs_[resolved_job_count_++];
+  job.draws.clear();
   job.phys_base = phys_base;
   if (src_surf) {
     job.has_clear = src_surf->has_clear || need_init;
     std::memcpy(job.clear_color, src_surf->clear_color, sizeof(job.clear_color));
-    job.draws = std::move(src_surf->draws);
+    job.draws.swap(src_surf->draws);
     src_surf->has_clear = false;
     src_surf->draws.clear();
   } else {
     job.has_clear = need_init;
   }
-  resolved_surface_jobs_.push_back(std::move(job));
 }
 
 SDL_GPUTexture* NativeRenderer::LookupResolvedSurfaceTexture(uint32_t phys_base) const noexcept {
@@ -2138,26 +2185,30 @@ void NativeRenderer::DrainCompletedSlot(AsyncFrameSlot& slot, bool wait) {
     }
 
     // Feed ScreenWatcher 320x180 [R, G, B, Luma] directly from mapped download without a 2nd readback.
-    constexpr uint32_t kSwW = 320u;
-    constexpr uint32_t kSwH = 180u;
-    sw_rgbl_.resize(size_t(kSwW) * kSwH * 4u);
-    const uint8_t* src = static_cast<const uint8_t*>(mapped);
-    uint8_t* dst = sw_rgbl_.data();
-    for (uint32_t y = 0; y < kSwH; ++y) {
-      const uint32_t sy = (y * slot.height) / kSwH;
-      const uint8_t* srow = src + size_t(sy) * slot.width * 4u;
-      for (uint32_t x = 0; x < kSwW; ++x) {
-        const uint32_t sx = (x * slot.width) / kSwW;
-        const uint8_t* px = srow + size_t(sx) * 4u;
-        const uint8_t r = px[0], g = px[1], b = px[2];
-        dst[0] = r;
-        dst[1] = g;
-        dst[2] = b;
-        dst[3] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
-        dst += 4;
+    // The full download also feeds the preview. Only the thumbnail is optional.
+    if (!rex_monitor::IsInGameplay() || rex_monitor::GetCurrentScreenId() != SCREEN_GAMEPLAY ||
+        (frame_counter_ % 6u) == 0) {
+      constexpr uint32_t kSwW = 320u;
+      constexpr uint32_t kSwH = 180u;
+      sw_rgbl_.resize(size_t(kSwW) * kSwH * 4u);
+      const uint8_t* src = static_cast<const uint8_t*>(mapped);
+      uint8_t* dst = sw_rgbl_.data();
+      for (uint32_t y = 0; y < kSwH; ++y) {
+        const uint32_t sy = (y * slot.height) / kSwH;
+        const uint8_t* srow = src + size_t(sy) * slot.width * 4u;
+        for (uint32_t x = 0; x < kSwW; ++x) {
+          const uint32_t sx = (x * slot.width) / kSwW;
+          const uint8_t* px = srow + size_t(sx) * 4u;
+          const uint8_t r = px[0], g = px[1], b = px[2];
+          dst[0] = r;
+          dst[1] = g;
+          dst[2] = b;
+          dst[3] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+          dst += 4;
+        }
       }
+      rex::ui::Presenter::UpdateScreenWatcherFrame(sw_rgbl_.data(), kSwW, kSwH, NowMs());
     }
-    rex::ui::Presenter::UpdateScreenWatcherFrame(sw_rgbl_.data(), kSwW, kSwH, NowMs());
     SDL_UnmapGPUTransferBuffer(device_, slot.download_tb);
   }
   slot.has_download = false;
@@ -2178,6 +2229,7 @@ void NativeRenderer::RenderDrawListToPass(SDL_GPUCommandBuffer* cmd, SDL_GPURend
   const float fw = float(pass_w);
   const float fh = float(pass_h);
 
+  s_submitted_ui_draws.fetch_add(static_cast<unsigned>(draws.size()), std::memory_order_relaxed);
   for (const auto& d : draws) {
     SDL_GPUGraphicsPipeline* want_pipe = nullptr;
     if (d.guest_blend_control != 0u || (d.guest_color_mask & 0xFu) != 0xFu) {
@@ -2332,7 +2384,8 @@ void NativeRenderer::EndFrameAndPresent() {
     }
   }
 
-  for (const auto& job : resolved_surface_jobs_) {
+  for (size_t i = 0; i < resolved_job_count_; ++i) {
+    const auto& job = resolved_surface_jobs_[i];
     auto it = resolved_surfaces_.find(job.phys_base);
     if (it == resolved_surfaces_.end() || !it->second.color_tex || !it->second.depth_tex) continue;
     const ResolvedSurfaceTarget& rt = it->second;
@@ -2352,7 +2405,14 @@ void NativeRenderer::EndFrameAndPresent() {
       SDL_EndGPURenderPass(arp);
     }
   }
-  resolved_surface_jobs_.clear();
+  // Keep texture uploads and offscreen resolves alive across dropped frames.
+  // Skip only the disposable main pass, FSR and preview download.
+  if (GetActiveTargetFps() == 40 && frame_counter_ % 3 == 0 &&
+      rex::ui::Presenter::IsBypassXenosPm4() && frame_pass1_draws_ != 0) {
+    SDL_SubmitGPUCommandBuffer(cmd);
+    FlushPendingTextureReleases();
+    return;
+  }
 
   {
     SDL_GPUColorTargetInfo cti{};
@@ -2474,9 +2534,14 @@ void NativeRenderer::EndFrameAndPresent() {
   const char* reason = !is_ready() ? "GPU pipelines not ready"
                                    : (frame_pass1_draws_ == 0u ? "waiting for native draws > 0" : "");
   rex::ui::Presenter::SetBypassXenosPm4(bypass);
+  // Native publishes from the same download as the preview. Never let the
+  // empty Xenos render target overwrite it, even during controller replays.
+  rex::ui::Presenter::SetScreenWatcherPaused(bypass);
   PublishTelemetry(true, true, bypass, reason);
   if (bypass) {
-    rex::ui::Presenter::NotifyExternalGuestFramePresented();
+    // VdSwap already signalled this frame. A second ready flag can race
+    // the UI thread and present the same guest frame twice.
+    rex::ui::Presenter::RecordRenderedFrame();
   }
 }
 

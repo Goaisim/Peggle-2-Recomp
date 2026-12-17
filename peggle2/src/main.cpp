@@ -61,6 +61,7 @@
 #include <mach/mach_time.h>
 #endif
 #endif
+#include "background_qos.h"
 
 #if REX_PLATFORM_IOS
 #include "../ios/ios_bridge.h"
@@ -328,6 +329,7 @@ constexpr int kDefaultMouseAim = kAimGuestTurretLock;
 
 // Global Interactive Settings State
 static std::atomic<int> g_target_fps_index{kDefaultTargetFpsIdx}; // Default: 60 Hz
+static std::atomic<int> g_power_mode{0};
 static std::atomic<int> g_opt_vsync{kDefaultVSync};     // Default: Off (Host Pacer) / On (VSync) on iOS
 static std::atomic<int> g_opt_limiter{kLimiterMatchTargetHz}; // Default: Match Target Hz
 static std::atomic<int> g_opt_res{kRes720p};        // Default: 1.0x (720p)
@@ -365,12 +367,12 @@ static std::atomic<int> g_selected_cheat_item{0};
 #if REX_PLATFORM_IOS
 constexpr int kMenuIdxArtPack = 15;
 constexpr int kMenuIdxMagicalMasters = 16;
-constexpr int kMenuItemCount = 17;
+constexpr int kMenuItemCount = 18;
 #else
 constexpr int kMenuIdxRenderer = 17;
 constexpr int kMenuIdxArtPack = 18;
 constexpr int kMenuIdxMagicalMasters = 19;
-constexpr int kMenuItemCount = 20;
+constexpr int kMenuItemCount = 21;
 #endif
 constexpr int kMenuIdxInstallMm = kMenuItemCount;
 constexpr int kMenuIdxCheats = kMenuItemCount + 1;
@@ -577,6 +579,7 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
 #endif
   { "art_pack",        &g_opt_art_pack,        0,                    2 },
   { "magical_masters", &g_opt_magical_masters, 0,                    2 },
+  { "power_mode",      &g_power_mode,         0,                    2 },
 };
 
 static std::filesystem::path GetExeDirectory();
@@ -806,6 +809,7 @@ static void ApplyRendererSetting(int mode, bool notify) {
   peggle2::native_renderer::SetRendererMode(clamped);
   if (clamped == peggle2::native_renderer::kRendererXenos) {
     rex::ui::Presenter::SetBypassXenosPm4(false);
+    rex::ui::Presenter::SetScreenWatcherPaused(false);
   }
   if (notify) {
     peggle2::native_renderer::NotifyNativeRendererToggle();
@@ -1125,7 +1129,7 @@ static int64_t MonotonicGuestClockNs() {
 static int64_t AdvanceGuestHookDeadlineNs(int64_t prev_deadline_ns, int64_t wake_ns) {
   // Prevent post-stall catch-up bursts while allowing <=250 us phase recovery for steady 60.0 Hz.
   const int64_t next_dl = prev_deadline_ns + kGuestHookIntervalNs;
-  const int64_t min_next = wake_ns + kGuestHookIntervalNs - 250'000LL;
+  const int64_t min_next = wake_ns + kGuestHookIntervalNs - 1'500'000LL;
   return (next_dl < min_next) ? (wake_ns + kGuestHookIntervalNs) : next_dl;
 }
 
@@ -1169,6 +1173,8 @@ static bool PaceGuestSimSecondStep() {
 static int64_t ClampGuestHookSleepNs(int64_t rem_ns) {
   return std::clamp(rem_ns, int64_t{0}, int64_t{33'000'000LL});
 }
+
+static std::atomic<unsigned> g_pacer_wakes{0};
 
 static float PaceGuestHook60Hz() {
   ScopedMainThreadStage stage_guard("PaceGuestHook60Hz");
@@ -1221,12 +1227,14 @@ static float PaceGuestHook60Hz() {
       if (cur_ns - sleep_start_ns > 40'000'000LL) break;
       const int64_t rem_ns = ClampGuestHookSleepNs(deadline_ns - cur_ns);
       if (rem_ns <= 0) break;
-      if (rem_ns > 800'000LL) {
-        const int64_t wait_100ns = std::max<int64_t>(1000LL, (rem_ns - 600'000LL) / 100LL);
+      const int64_t margin = g_power_mode.load(std::memory_order_relaxed) ? 0 : 200'000;
+      if (rem_ns > margin + 100'000) {
+        const int64_t wait_100ns = (rem_ns - margin) / 100LL;
         LARGE_INTEGER due{};
         due.QuadPart = -wait_100ns;
         if (SetWaitableTimer(tls_timer.h, &due, 0, nullptr, nullptr, FALSE)) {
           WaitForSingleObject(tls_timer.h, 35);
+          g_pacer_wakes.fetch_add(1, std::memory_order_relaxed);
         } else {
           Sleep(1);
         }
@@ -1245,11 +1253,8 @@ static float PaceGuestHook60Hz() {
       const int64_t cur_ns = MonotonicGuestClockNs();
       const int64_t rem_ns = deadline_ns - cur_ns;
       if (rem_ns <= 0) break;
-      if (rem_ns > 1'500'000LL) {
-        Sleep(1);
-      } else {
-        std::this_thread::yield();
-      }
+      std::this_thread::sleep_for(std::chrono::nanoseconds(rem_ns));
+      g_pacer_wakes.fetch_add(1, std::memory_order_relaxed);
     }
   }
 #elif defined(__APPLE__)
@@ -1875,7 +1880,7 @@ static void RunColliderSelfCheck() {
     rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 21);
     rex_monitor::StepMenuFocusServo(0.50f, 0.50f, true, false, false, 6450);
     rex_monitor::GetScreenWatcherState(st, cands);
-    TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 5 &&
+    TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 7 &&
               std::strcmp(cands[0].name, "ADV_LEVELS") == 0 && cands[0].x0 < 0.17f);
     // Hovering Bjorn (x=0.10) or dead zone before 0.58 (x=0.50) must NOT trigger scroll
     auto bjorn_hover = rex_monitor::StepMenuFocusServo(0.10f, 0.55f, true, false, false, 6460);
@@ -1919,7 +1924,7 @@ static void RunColliderSelfCheck() {
     fill_rect(0.580f, 0.340f, 0.960f, 0.740f, 40, 125, 200);
     rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 22);
     rex_monitor::GetScreenWatcherState(st, cands);
-    TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 6 &&
+    TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 8 &&
               std::strcmp(cands[0].name, "ADV_PREV_WORLD") == 0);
     auto gap_hover = rex_monitor::StepMenuFocusServo(0.18f, 0.55f, true, false, false, 7520);
     TC_ASSERT(!gap_hover.has_target && gap_hover.buttons_or_mask == 0);
@@ -2380,7 +2385,7 @@ static void RunColliderSelfCheck() {
       rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 50);
       rex_monitor::SetScreenForTest(SCREEN_ADVENTURE_CAROUSEL);
       rex_monitor::GetScreenWatcherState(st, cands);
-      TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 6 &&
+      TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 8 &&
                 std::strcmp(cands[1].name, "ADV_LEVELS") == 0);
       auto mh_click = rex_monitor::StepMenuFocusServo(0.310f, 0.570f, true, true, false, 20000);
       TC_ASSERT(mh_click.has_target && std::strcmp(mh_click.target_name, "ADV_LEVELS") == 0 &&
@@ -2393,6 +2398,72 @@ static void RunColliderSelfCheck() {
       if (tc_log) AppendTcFileLog("C:/Peggle2Recomp/tc_audit.log", "[TC] Section 9 (Mountain Highs + settle unblock) passed\n");
     }
     if (tc_log) AppendTcFileLog("C:/Peggle2Recomp/tc_audit.log", "[TC] Section 8 (pause hover + visual turret + deadzone) passed\n");
+    rex_monitor::ClearTestState();
+    clear_frame(60, 100, 130);
+    add_bottom_bar();
+    fill_rect(0.262f, 0.905f, 0.422f, 0.978f, 40, 140, 220);
+    rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 52);
+    rex_monitor::SetScreenForTest(SCREEN_MASTER_SELECT);
+    for (int count : {6, 8}) {
+      for (int slot = 0; slot < count; ++slot) {
+        rex_monitor::SetMasterSlotForTest(count, slot);
+        rex_monitor::GetScreenWatcherState(st, cands);
+        TC_ASSERT(cands.size() == size_t(count + 3) && st.has_highlight);
+        TC_ASSERT(st.hl_row == (slot >= 5) && st.hl_col == (slot < 5 ? slot : count == 6 ? 2 : slot - 4));
+        TC_ASSERT(std::strcmp(st.hl_name, cands[slot].name) == 0);
+        const auto hover = rex_monitor::StepMenuFocusServo(cands[slot].cu, cands[slot].cv,
+                                                          true, false, false, 22000 + slot * 250);
+        TC_ASSERT(hover.aligned && hover.buttons_or_mask == 0);
+      }
+    }
+    // Only Random accepts Up. Both extra masters take the same navigation
+    // path as the top five, despite being drawn on the bottom row.
+    for (int slot : {5, 6}) {
+      rex_monitor::SetMasterSlotForTest(8, slot);
+      rex_monitor::GetScreenWatcherState(st, cands);
+      auto next = rex_monitor::StepMenuFocusServo(cands[slot + 1].cu, cands[slot + 1].cv,
+                                                  true, true, false, 24000 + (slot - 5) * 300);
+      TC_ASSERT(next.buttons_or_mask == 0x0002 && !next.aligned);
+    }
+    rex_monitor::SetMasterSlotForTest(8, 7);
+    auto to_windy = rex_monitor::StepMenuFocusServo(0.46f, 0.69f, true, true, false, 24600);
+    TC_ASSERT(to_windy.buttons_or_mask == 0x0001 && !to_windy.aligned);
+    rex_monitor::SetMasterSlotForTest(8, 5);
+    auto confirm = rex_monitor::StepMenuFocusServo(0.46f, 0.69f, true, false, false, 24900);
+    TC_ASSERT(confirm.buttons_or_mask == 0x1000 && confirm.aligned);
+    rex_monitor::SetScreenForTest(SCREEN_MASTER_SELECT);
+    auto costume = rex_monitor::StepMenuFocusServo(0.33f, 0.94f, true, true, false, 25000);
+    TC_ASSERT(costume.buttons_or_mask == 0x8000);
+    rex_monitor::GetScreenWatcherState(st, cands);
+    TC_ASSERT(cands.empty() && st.in_transition && !st.has_target);
+    rex_monitor::ClearTestState();
+    // Locked Celestial beside Hollow, then Hollow beside Jimmy. The right
+    // card must be directly addressable even with a bright sky behind it.
+    for (int side : {0, 1}) {
+      clear_frame(150, 195, 255);
+      add_bottom_bar();
+      fill_rect(0.24f, 0.35f, 0.48f, 0.42f, 85, 55, 45);
+      fill_rect(0.78f, 0.36f, 0.99f, 0.43f, 85, 55, 45);
+      fill_rect(0.228f, 0.46f, 0.46f, 0.68f, 45, 65, 99);
+      fill_rect(0.77f, 0.46f, 0.99f, 0.68f, 40, 140, 220);
+      const float x = side ? 0.89f : 0.78f;
+      fill_rect(x, 0.46f, x + 0.09f, 0.68f, 240, 195, 30);
+      rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 53 + side);
+      rex_monitor::SetScreenForTest(SCREEN_MAIN_MENU);
+      rex_monitor::GetScreenWatcherState(st, cands);
+      TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 8);
+      TC_ASSERT(st.hl_col == 2 + side);
+    }
+    rex_monitor::ClearTestState();
+    clear_frame(60, 90, 110);
+    fill_rect(0.35f, 0.87f, 0.52f, 0.95f, 40, 140, 220);
+    fill_rect(0.635f, 0.87f, 0.805f, 0.95f, 40, 140, 220);
+    fill_rect(0.36f, 0.88f, 0.39f, 0.93f, 200, 40, 40);
+    fill_rect(0.76f, 0.88f, 0.79f, 0.93f, 40, 195, 70);
+    rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 55);
+    rex_monitor::SetScreenForTest(SCREEN_GAMEPLAY);
+    rex_monitor::GetScreenWatcherState(st, cands);
+    TC_ASSERT(st.screen_id == SCREEN_RESULTS && cands.size() == 2);
     rex_monitor::ClearTestState();
   }
 
@@ -2906,6 +2977,7 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
         rex_monitor::StepMenuFocusServo(mx, my, mhover, mclick, false, now_ms);
     g_telemetry_hover_id.store(srv.has_target ? (srv.aligned ? "AlignedBtn" : "MenuBtn") : "None",
                                std::memory_order_relaxed);
+    if (srv.suppress_navigation) g_play_dpad_ticks = 0;
     if (srv.buttons_or_mask & 0x000F) {
       g_play_dpad_mask = srv.buttons_or_mask & 0x000F;
       g_play_dpad_ticks = 4;
@@ -2917,7 +2989,7 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
     }
   } else {
     g_hud_cursor_valid.store(false, std::memory_order_relaxed);
-    const uint16_t act = out.buttons & 0x3010;
+    const uint16_t act = out.buttons & 0xB010;
     const uint16_t edge = act & static_cast<uint16_t>(~g_play_prev_action_mask);
     g_play_prev_action_mask = act;
     if (edge != 0) {
@@ -2987,10 +3059,20 @@ extern "C" float GetDeterministicPresetDtSec() {
   return static_cast<float>(g_active_guest_dt);
 }
 
+#if !REX_PLATFORM_IOS
+extern "C" unsigned TakeNativeUiDrawCount();
+#endif
 extern "C" uint32_t GetActiveTargetFps() {
   int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
-  return kFpsPresets[fps_idx].hz;
+  if (g_power_mode.load(std::memory_order_relaxed)) return 40;
+  const uint32_t hz = kFpsPresets[fps_idx].hz;
+#if !REX_PLATFORM_IOS
+  // Select the SDK's guest-frame gate for high refresh displays. Explicit
+  // uncapped presentation remains available for profiling.
+  if (hz > 60 && g_opt_limiter.load(std::memory_order_relaxed) != kLimiterUncapped) return 60;
+#endif
+  return hz;
 }
 
 // ---------------------------------------------------------------------------
@@ -3303,10 +3385,11 @@ extern "C" REX_FUNC(sub_8261FE50) {
   int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
   int limiter_idx = g_opt_limiter.load(std::memory_order_relaxed);
-  bool is_uncapped = (fps_idx == kFpsUncapped) || (limiter_idx == kLimiterUncapped);
+  const bool is_uncapped = !g_power_mode.load(std::memory_order_relaxed) &&
+      (fps_idx == kFpsUncapped || limiter_idx == kLimiterUncapped);
   rex::ui::Presenter::SetUncappedPresent(is_uncapped);
 
-  uint32_t target_hz = kFpsPresets[fps_idx].hz;
+  const uint32_t target_hz = GetActiveTargetFps();
   uint32_t interval = (vsync == kVSyncOn) ? 1 : 0;
   REX_STORE_U32(ctx.r3.u32 + 14000, interval);
 
@@ -3315,13 +3398,13 @@ extern "C" REX_FUNC(sub_8261FE50) {
   g_guest_step_dt = 1.0 / 60.0;
 
   static int last_synced_vsync = -1;
-  static int last_synced_fps = -1;
+  static uint32_t last_synced_hz = ~0u;
   static int last_synced_limiter = -1;
   static int last_synced_res = -1;
   static int last_synced_tex = -1;
   static int last_synced_audio = -1;
 
-  if (last_synced_vsync != vsync || last_synced_fps != fps_idx || last_synced_limiter != limiter_idx) {
+  if (last_synced_vsync != vsync || last_synced_hz != target_hz || last_synced_limiter != limiter_idx) {
     rex::cvar::SetFlagByName("vsync", (vsync == kVSyncOn) ? "true" : "false");
     rex::cvar::SetFlagByName("VSyncInterval", (vsync == kVSyncOn) ? "1" : "0");
     rex::cvar::SetFlagByName("TargetFPS", std::to_string(target_hz));
@@ -3333,7 +3416,7 @@ extern "C" REX_FUNC(sub_8261FE50) {
     rex_ios_set_target_fps(target_hz);
 #endif
     last_synced_vsync = vsync;
-    last_synced_fps = fps_idx;
+    last_synced_hz = target_hz;
     last_synced_limiter = limiter_idx;
   }
 
@@ -4380,12 +4463,12 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
  private:
   void DrawUiColliderOverlay(ImGuiIO& io) {
     RexGpuUiMonitorSnapshotMirror gpu{};
-    std::vector<RexGuestWidgetBox> guest_widgets;
+    static thread_local std::vector<RexGuestWidgetBox> guest_widgets;
     RexMonitorServoOutput servo{};
     rex_monitor::GetSnapshotForOverlay(gpu, guest_widgets, servo);
 
     RexScreenWatcherStatus sw{};
-    std::vector<RexCandidateButton> candidates;
+    static thread_local std::vector<RexCandidateButton> candidates;
     rex_monitor::GetScreenWatcherState(sw, candidates);
 
     float nx = g_hud_cursor_nx.load(std::memory_order_relaxed);
@@ -4419,6 +4502,12 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
     dl->AddRect(ImVec2(hx, hy), ImVec2(hx + hdr_sz.x + 20.0f, hy + hdr_sz.y + 8.0f),
                 IM_COL32(0, 230, 220, 210), 4.0f);
     dl->AddText(ImVec2(hx + 10.0f, hy + 4.0f), IM_COL32(120, 255, 240, 255), hdr);
+    if (sw.in_transition) return;
+    if (in_gp || sw.screen_id == SCREEN_GAMEPLAY) {
+      guest_widgets.clear();
+      candidates.clear();
+      sw.has_target = sw.has_highlight = false;
+    }
 
     // 1. Cyan wireframes: All active screen hitboxes on the current 0.1s classified screen.
     for (size_t i = 0; i < candidates.size(); ++i) {
@@ -4446,19 +4535,11 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 
     // 3. Gameplay-only HUD & Playfield zones when turret is ticking.
     if (in_gp) {
-      int flash_z = g_hud_flash_zone.load(std::memory_order_relaxed);
-      int flash_t = g_hud_flash_ticks.load(std::memory_order_relaxed);
-      for (int i = 0; i < 3; ++i) {
-        const auto& z = kGameplayZones[i];
-        ImVec2 p0(vp.x + z.x0 * vp.w, vp.y + z.y0 * vp.h);
-        ImVec2 p1(vp.x + z.x1 * vp.w, vp.y + z.y1 * vp.h);
-        bool flashing = (flash_t > 0 && flash_z == i);
-        ImU32 line_col = flashing ? IM_COL32(255, 70, 70, 255)
-                                  : (z.is_aim_zone ? IM_COL32(80, 240, 130, 180)
-                                                   : IM_COL32(0, 240, 230, 220));
-        dl->AddRect(p0, p1, line_col, 3.0f, 0, flashing ? 3.0f : 1.75f);
-        dl->AddText(ImVec2(p0.x + 6.0f, p0.y + 5.0f), line_col, z.label);
-      }
+      // Gameplay side panels are artwork, not menu targets.
+      const auto& z = kGameplayZones[2];
+      dl->AddRect(ImVec2(vp.x + z.x0 * vp.w, vp.y + z.y0 * vp.h),
+                  ImVec2(vp.x + z.x1 * vp.w, vp.y + z.y1 * vp.h),
+                  IM_COL32(80, 240, 130, 180));
     }
 
     // 4. Bright Green wireframe: HoveredButton under mouse cursor.
@@ -5496,6 +5577,10 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
           g_opt_magical_masters.store(cur ? 0 : 1, std::memory_order_relaxed);
         });
       }
+    draw_option(kMenuItemCount - 1, "Power Mode:",
+                g_power_mode.load() ? "Eco (Cooler)" : "Balanced", [](int) {
+      g_power_mode.store(1 - g_power_mode.load());
+    });
 
       // Installer / Import Action: launch fPKG GUI on desktop or Document Picker on iOS
       {
@@ -6270,6 +6355,7 @@ std::optional<rex::PathConfig> Peggle2App::OnFinalizePaths(const rex::PathConfig
 // Background Telemetry Reporter & Hotkey Watcher
 // ---------------------------------------------------------------------------
 static std::thread g_cadence_reporter([] {
+    peggle2::ConfigureBackgroundThread();
   static uint64_t last_rendered_count = 0;
   static uint64_t last_host_count = 0;
   static uint64_t last_vdswap_entry_count = 0;
@@ -6386,9 +6472,15 @@ static std::thread g_cadence_reporter([] {
     s_last_fence_timeouts = cp.fence_timeout_count;
     // 40 Hz mode skips every third swap's present on purpose.
     const uint32_t expected_gpuswap_hz =
-        (kFpsPresets[fps_idx].hz == 40) ? vdswap_hz * 2 / 3 : vdswap_hz;
+        (GetActiveTargetFps() == 40) ? vdswap_hz * 2 / 3 : vdswap_hz;
     const auto nt_cad = rex::ui::Presenter::GetNativeRendererTelemetry();
     const bool native_bypass_cad = (nt_cad.active && nt_cad.bypass_effective);
+    const auto wakes = g_pacer_wakes.exchange(0, std::memory_order_relaxed);
+    unsigned draws = cp.gpu_draws_per_sec;
+#if !REX_PLATFORM_IOS
+    const unsigned native_draws = TakeNativeUiDrawCount();
+    if (native_bypass_cad) draws = native_draws;
+#endif
     const bool cadence_abnormal =
         (guest_fps_val > 0 && std::fabs(speed - 1.0f) > 0.02f) ||
         hft.over33 > 0 || gft.over20 > 0 ||
@@ -6401,7 +6493,7 @@ static std::thread g_cadence_reporter([] {
            "Rendered=%u Sim=%u (%.2fx speed) | "
            "HostFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u >33ms=%u) | "
            "GuestFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u) | "
-           "Perf(cpu=%.2f pres=%.2f nat=%.2f)\n",
+           "PacerWakes=%u Perf(cpu=%.2f pres=%.2f nat=%.2f)\n",
            kFpsPresets[fps_idx].name,
            native_bypass_cad ? "Native" : "Xenos",
 #if !REX_PLATFORM_IOS
@@ -6412,7 +6504,7 @@ static std::thread g_cadence_reporter([] {
            GetTexFilterName(g_opt_tex.load(std::memory_order_relaxed)),
            rex::GetRuntimeBuildTag(),
            hook_hz, vdswap_hz, gpuswap_hz, vblank_hz, host, GetAppBuildSha(),
-           native_bypass_cad ? nt_cad.total_draws : cp.gpu_draws_per_sec,
+           draws,
            cp.gpu_resolves_per_sec,
            static_cast<unsigned long long>(cp.issue_swap_early_returns),
            static_cast<unsigned long long>(cp.fence_timeout_count),
@@ -6420,6 +6512,7 @@ static std::thread g_cadence_reporter([] {
            ren, guest_fps_val, speed,
            hft.p50, hft.p95, hft.p99, hft.max, hft.over20, hft.over33,
            gft.p50, gft.p95, gft.p99, gft.max, gft.over20,
+             wakes,
            has_pm ? pm.avg_cpu_ms : -1.0f, has_pm ? pm.avg_present_ms : -1.0f,
            native_bypass_cad ? nt_cad.native_frame_ms : -1.0f);
     fflush(stdout);
@@ -7149,7 +7242,8 @@ extern "C" REX_FUNC(sub_8260D410) {
             show_colliders || g_test_replay_mode.load(std::memory_order_relaxed) ||
             (cursor_enabled && !s_controller_active && !menu_open);
         rex::ui::Presenter::SetScreenWatcherPaused(
-            in_gameplay ? !sw_needed_gameplay : !sw_needed_menu);
+            rex::ui::Presenter::IsBypassXenosPm4() ||
+            (in_gameplay ? !sw_needed_gameplay : !sw_needed_menu));
 
         g_hud_cursor_nx.store(norm_x, std::memory_order_relaxed);
         g_hud_cursor_ny.store(norm_y, std::memory_order_relaxed);
@@ -7365,6 +7459,7 @@ extern "C" REX_FUNC(sub_8260D410) {
                 srv.has_target ? (srv.aligned ? "AlignedBtn" : "MenuBtn")
                                : (menu_mode_now == kMenuWheelFlickClick ? "Wheel/Flick" : "None"),
                 std::memory_order_relaxed);
+            if (srv.suppress_navigation) s_pulse_on = 0;
             if (srv.buttons_or_mask & 0x000F) {
               s_pulse_mask = srv.buttons_or_mask & 0x000F;
               s_pulse_on = 3;  // 3-frame pulse per 0.1s tick
@@ -7467,7 +7562,7 @@ extern "C" REX_FUNC(sub_8260D410) {
           const uint16_t kb_edge =
               kb_action_mask & static_cast<uint16_t>(~s_prev_kb_action_mask);
           s_prev_kb_action_mask = kb_action_mask;
-          const uint16_t pad_action = existing_buttons & 0x3010;
+          const uint16_t pad_action = existing_buttons & 0xB010;
           const uint16_t pad_edge =
               pad_action & static_cast<uint16_t>(~s_prev_pad_action_mask);
           s_prev_pad_action_mask = pad_action;
@@ -7477,8 +7572,9 @@ extern "C" REX_FUNC(sub_8260D410) {
         }
       } else {
         rex::ui::Presenter::SetScreenWatcherPaused(
-            (g_opt_ui_colliders.load(std::memory_order_relaxed) != kCollidersOn) &&
-            !g_test_replay_mode.load(std::memory_order_relaxed));
+            rex::ui::Presenter::IsBypassXenosPm4() ||
+            ((g_opt_ui_colliders.load(std::memory_order_relaxed) != kCollidersOn) &&
+             !g_test_replay_mode.load(std::memory_order_relaxed)));
         g_hud_cursor_valid.store(false, std::memory_order_relaxed);
         g_touch_dragging.store(false, std::memory_order_relaxed);
         s_has_last_screen_cursor = false;

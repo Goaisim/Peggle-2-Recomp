@@ -333,6 +333,7 @@ class NativeRenderer {
   std::vector<QueuedDraw> queued_draws_;
   std::array<UISurface, 8> ui_surfaces_{};
   std::vector<ResolvedSurfaceJob> resolved_surface_jobs_;
+  size_t resolved_job_count_ = 0;
   std::unordered_map<uint32_t, ResolvedSurfaceTarget> resolved_surfaces_;
   std::vector<uint8_t> staging_vb_;
   std::vector<uint8_t> staging_ib_;
