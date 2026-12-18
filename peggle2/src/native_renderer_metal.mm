@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <chrono>
 #include <memory>
 
 extern "C" uint32_t GetActiveTargetFps();
@@ -59,6 +60,7 @@ struct Texture {
 struct Frame {
   id<MTLBuffer> vertices = nil, indices = nil;
   id<MTLCommandBuffer> submitted = nil;
+  dispatch_semaphore_t ready = dispatch_semaphore_create(0);
   Texture output, depth, video;
 };
 
@@ -68,7 +70,7 @@ struct MetalState {
   id<MTLDepthStencilState> depth = nil;
   id<MTLSamplerState> samplers[4]{};
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;
-  Frame frames[2];
+  Frame frames[3];
   Frame* current = nullptr;
   Texture white;
   uint32_t phase = 0;
@@ -176,14 +178,24 @@ bool NativeRenderer::Initialize(bool) {
 
 bool NativeRenderer::PrepareTargets(uint32_t width, uint32_t height) {
   @autoreleasepool {
-    auto& f = device_->frames[frame_counter_ % 2];
-    device_->current = &f;
-    if (f.submitted && f.submitted.status < MTLCommandBufferStatusCompleted)
-      [f.submitted waitUntilCompleted];
+    // Never overwrite geometry or movie planes still being read by Metal.
+    Frame* available = nullptr;
+    for (unsigned i = 0; i < 3; ++i) {
+      auto& slot = device_->frames[(frame_counter_ + i) % 3];
+      if (!slot.submitted || dispatch_semaphore_wait(slot.ready, DISPATCH_TIME_NOW) == 0) {
+        available = &slot;
+        break;
+      }
+    }
+    device_->current = available;
+    if (!available) return false;
+    auto& f = *available;
     staging_vb_.bytes = static_cast<uint8_t*>(f.vertices.contents);
     staging_ib_.bytes = static_cast<uint8_t*>(f.indices.contents);
     device_->failed = f.submitted.status == MTLCommandBufferStatusError ||
                       !device_->Targets(f.output, f.depth, width, height);
+    f.submitted = nil;
+    rex::ui::Presenter::SetBypassXenosPm4(!device_->failed);
     target_width_ = width;
     target_height_ = height;
     return true;
@@ -239,6 +251,8 @@ Texture* NativeRenderer::UploadVideo(uint32_t w, uint32_t h, bool alpha) {
 
 void NativeRenderer::EndFrameAndPresent() {
   @autoreleasepool {
+    if (!frame_open_) return;
+    const auto start = std::chrono::steady_clock::now();
     frame_open_ = false;
     auto& state = *device_;
     auto& f = *state.current;
@@ -317,12 +331,18 @@ void NativeRenderer::EndFrameAndPresent() {
       if (present && !state.failed)
         state.failed = !encode(f.output, f.depth, clear_color_, queued_draws_);
       if (!state.failed) {
+        dispatch_semaphore_t ready = f.ready;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+          dispatch_semaphore_signal(ready);
+        }];
         f.submitted = cmd;
         PeggleCommitNative(cmd, present ? f.output.image : nil, uint32_t(queued_draws_.size()));
         if (present) rex::ui::Presenter::SetBypassXenosPm4(true);
       }
     }
     if (state.failed) rex::ui::Presenter::SetBypassXenosPm4(false);
+    frame_cpu_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
     PublishTelemetry(true, true, rex::ui::Presenter::IsBypassXenosPm4(),
                      state.failed ? "Metal submission failed" : "");
 

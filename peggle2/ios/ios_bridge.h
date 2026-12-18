@@ -220,6 +220,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest();
 struct RexIosPerfSnapshot {
   float cpu_ms = 0.0f;
   float enc_ms = 0.0f;
+  float tex_ms = 0.0f;
   float gpu_ms = 0.0f;
   uint32_t draws_per_frame = 0;
   uint32_t tex_uploads_per_frame = 0;

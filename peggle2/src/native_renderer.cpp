@@ -38,6 +38,9 @@ std::atomic<uint32_t> g_window_phys_w{1280};
 std::atomic<uint32_t> g_window_phys_h{720};
 
 inline bool IsTexDiagEnabled() noexcept {
+#if REX_PLATFORM_IOS
+  return false;
+#else
   static const bool s_on = []() noexcept -> bool {
 #ifdef _WIN32
     char* buf = nullptr;
@@ -54,6 +57,7 @@ inline bool IsTexDiagEnabled() noexcept {
 #endif
   }();
   return s_on;
+#endif
 }
 
 }  // namespace
@@ -1426,6 +1430,9 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
   frame_fallback_draws_ = 0;
   frame_uploaded_const_bytes_ = 0;
   frame_cpu_ns_ = 0;
+#if REX_PLATFORM_IOS
+  texture_cpu_ms.store(float(texture_ns) * 1e-6f, std::memory_order_relaxed);
+#endif
   texture_ns = 0;
   queued_draws_.clear();
   resolved_job_count_ = 0;
@@ -1747,12 +1754,10 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
                                                              const uint32_t f[6],
                                                              GuestTextureDebugInfo* out_info,
                                                              uint32_t guest_tex_addr) {
-#if !REX_PLATFORM_IOS
   struct TextureTimer {
     uint64_t start = NowNs();
     ~TextureTimer() { texture_ns += NowNs() - start; }
   } timer;
-#endif
   Texture* fallback = fallback_checker_tex_ ? fallback_checker_tex_ : white_texture_;
   GuestTextureDebugInfo local_info{};
   local_info.guest_tex_addr = guest_tex_addr;
@@ -1788,12 +1793,17 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
   uint32_t phys_offset = 0u;
   const uint8_t* guest_pixels = GuestGpuPhysicalLocal(base, base_addr, &phys_offset);
   const size_t avail_bytes = (phys_offset < 0x20000000u) ? (0x20000000u - phys_offset) : 0u;
+#if REX_PLATFORM_IOS
+  // Include large tiled atlases when checking for guest address reuse.
+  const size_t hash_bytes = EstimateLinearTextureBytes(width, height, data_fmt, pitch_px, avail_bytes);
+#else
   const size_t hash_bytes = !tiled
       ? EstimateLinearTextureBytes(width, height, data_fmt, pitch_px, avail_bytes)
       : ((data_fmt == 20u || data_fmt == 18u) && width <= 512u && height <= 512u
              ? std::min(avail_bytes,
                         data_fmt == 18u ? (size_t(width) * height) / 2u : size_t(width) * height)
              : 0u);
+#endif
 
   const uint32_t f0_flags = ((f[0] >> 2) & 0xFFu) | (((f[3] >> 13) & 0x3Fu) << 8);
   const GuestTextureKey key{base_addr, width, height, data_fmt, tiled, pitch_px, swizzle, endian,
@@ -1834,6 +1844,7 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
       ComputeStatsOnRgba8(atlas.rgba, atlas.hd_width, atlas.hd_height, luma, chroma, mono);
       return UploadTexture(atlas.hd_width, atlas.hd_height, atlas.rgba);
     }
+    return nullptr;  // Only the HD worker expands BC3 on iOS.
 #else
     const uint32_t w = atlas.hd_width, h = atlas.hd_height;
     const size_t bytes = size_t((w + 3) / 4) * ((h + 3) / 4) * 16;
@@ -1871,9 +1882,9 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
         return tex;
       }
     }
-#endif
     DecodeTightBc3Rgba8(atlas.data.data(), atlas.hd_width, atlas.hd_height, tex_decode_scratch_);
     return upload_rgba_to_gpu(atlas.hd_width, atlas.hd_height, true, luma, chroma, mono);
+#endif
   };
 
   auto& hd_pack = peggle2::hd::GetHdTexturePack();
@@ -1921,13 +1932,14 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
   }
 
   if (it != tex_cache_.end()) {
+    const bool poll_hd = !REX_PLATFORM_IOS || it->second.last_used_frame != frame_counter_;
     it->second.last_used_frame = frame_counter_;
     if (it->second.failed) {
       if (out_info) *out_info = local_info;
       return fallback;
     }
     // Check non-blocking HD background decode completion for previously kPending entries.
-    if (it->second.hd_pending_key != 0u && !it->second.hd_upgraded &&
+    if (poll_hd && it->second.hd_pending_key != 0u && !it->second.hd_upgraded &&
         hd_pack.IsAvailable() && hd_pack.IsEnabled()) {
       std::shared_ptr<const peggle2::hd::DecodedTexture> hd_tex;
       if (hd_pack.AcquireDecodedByKey(it->second.hd_pending_key, it->second.hd_guest_w,

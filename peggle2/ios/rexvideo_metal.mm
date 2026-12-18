@@ -173,6 +173,7 @@ class MetalShader final : public Shader {
   MetalShader(xenos::ShaderType type, uint64_t hash, const uint32_t* dwords, size_t count)
       : Shader(type, hash, dwords, count) {}
 
+  bool compile_attempted = false;
   MslShaderInfo info{};
   id<MTLLibrary> library = nil;
   std::unordered_map<uint32_t, id<MTLFunction>> specialized;
@@ -195,6 +196,7 @@ class MetalShader final : public Shader {
 };
 
 static std::atomic<float> g_perf_enc_ms{0.0f};
+static std::atomic<float> g_perf_tex_ms{0.0f};
 static std::atomic<float> g_perf_gpu_ms{0.0f};
 static std::atomic<uint32_t> g_perf_draws{0};
 static std::atomic<uint32_t> g_perf_tex_uploads{0};
@@ -876,6 +878,7 @@ class MetalCommandProcessor final : public CommandProcessor {
         [device_ newComputePipelineStateWithFunction:[res_lib newFunctionWithName:@"clear"]
                                                error:&err];
 
+#if !REX_PLATFORM_IOS
     id<MTLLibrary> ui_lib = [device_ newLibraryWithSource:@(kPresentAndUiShaders) options:nil error:&err];
     if (ui_lib) {
       MTLRenderPipelineDescriptor* swp = [MTLRenderPipelineDescriptor new];
@@ -900,6 +903,7 @@ class MetalCommandProcessor final : public CommandProcessor {
       watcher_busy_[i].store(false, std::memory_order_relaxed);
       watcher_done_[i].store(false, std::memory_order_relaxed);
     }
+#endif
 
     handler_tracker_ = std::make_shared<CmdHandlerTracker>();
     ring_sem_ = dispatch_semaphore_create(kConstRingSlots - 1);
@@ -993,6 +997,17 @@ class MetalCommandProcessor final : public CommandProcessor {
     }
 
     auto shader = std::make_unique<MetalShader>(shader_type, hash, host_address, dword_count);
+    Shader* raw = shader.get();
+    it->second = std::move(shader);
+    return raw;
+  }
+
+  // Keep guest bindings valid across renderer switches. Translate only on a Xenos draw.
+  void EnsureCompiled(MetalShader* shader) {
+    if (!shader || shader->compile_attempted) return;
+    shader->compile_attempted = true;
+    const auto shader_type = shader->type();
+    const auto hash = shader->ucode_data_hash();
     rex::string::StringBuffer disasm;
     shader->AnalyzeUcode(disasm);
     MslTranslator translator;
@@ -1023,9 +1038,6 @@ class MetalCommandProcessor final : public CommandProcessor {
         rex::RecordShaderCompiled();
       }
     }
-    Shader* raw = shader.get();
-    it->second = std::move(shader);
-    return raw;
   }
 
   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
@@ -1045,6 +1057,8 @@ class MetalCommandProcessor final : public CommandProcessor {
 
     auto* vs = static_cast<MetalShader*>(active_vertex_shader_);
     auto* ps = static_cast<MetalShader*>(active_pixel_shader_);
+    EnsureCompiled(vs);
+    EnsureCompiled(ps);
     if (!vs || !vs->library || !ps || !ps->library) {
       return false;
     }
@@ -1451,7 +1465,8 @@ class MetalCommandProcessor final : public CommandProcessor {
                                                std::chrono::steady_clock::now() - swap_t0)
                                                .count());
         SmoothPerfMs(g_perf_enc_ms, float(frame_enc_ns_ + extra_ns) * 1e-6f);
-        frame_enc_ns_ = 0;
+        SmoothPerfMs(g_perf_tex_ms, float(frame_tex_ns_) * 1e-6f);
+        frame_enc_ns_ = frame_tex_ns_ = 0;
         g_perf_draws.store(frame_draws_, std::memory_order_relaxed);
         g_perf_tex_uploads.store(frame_tex_uploads_, std::memory_order_relaxed);
         frame_draws_ = 0;
@@ -1507,6 +1522,7 @@ class MetalCommandProcessor final : public CommandProcessor {
       }
       EndPass();
 
+#if !REX_PLATFORM_IOS
       const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count());
       for (int i = 0; i < 2; ++i) {
@@ -1588,6 +1604,7 @@ class MetalCommandProcessor final : public CommandProcessor {
           }
         }
       }
+#endif
 
       if (native) {
         if (commands_) Submit(false);
@@ -1605,7 +1622,8 @@ class MetalCommandProcessor final : public CommandProcessor {
                                              std::chrono::steady_clock::now() - swap_t0)
                                              .count());
       SmoothPerfMs(g_perf_enc_ms, float(frame_enc_ns_ + extra_ns) * 1e-6f);
-      frame_enc_ns_ = 0;
+      SmoothPerfMs(g_perf_tex_ms, float(frame_tex_ns_) * 1e-6f);
+      frame_enc_ns_ = frame_tex_ns_ = 0;
       const bool scheduled_ring_sig = (ring_sem_ != nil && swap_cmd != nil);
       if (scheduled_ring_sig) {
         dispatch_semaphore_t sem = ring_sem_;
@@ -1956,6 +1974,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
 
   id<MTLTexture> GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+    MetalEncScope texture_timer(frame_tex_ns_);
     // Check GPU resolve cache first.
     const auto* fmt_info = FormatInfo::Get(uint32_t(fetch.format));
     if (!fmt_info) return nil;
@@ -2759,6 +2778,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   id<MTLTexture> dummy_tex_ = nil;
   id<MTLComputePipelineState> resolve_pso_ = nil;
   id<MTLComputePipelineState> clear_pso_ = nil;
+#if !REX_PLATFORM_IOS
   id<MTLRenderPipelineState> watcher_pso_ = nil;
   id<MTLTexture> watcher_tex_[2]{};
   id<MTLBuffer> watcher_buf_[2]{};
@@ -2768,6 +2788,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool watcher_cap_fast_[2]{};
   int watcher_slot_ = 0;
   uint64_t last_watcher_ms_ = 0;
+#endif
   id<MTLTexture> gamma_ramp_ = nil;
   id<MTLTexture> last_resolved_tex_ = nil;
   uint64_t gamma_hash_ = 0;
@@ -2871,6 +2892,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   uint32_t frame_hd_uploads_ = 0;
   static constexpr uint32_t kMaxHdUploadsPerFrame = 3;
   uint64_t frame_enc_ns_ = 0;
+  uint64_t frame_tex_ns_ = 0;
 
   uint64_t generation_ = 1;
   uint64_t next_submit_seq_ = 1;
@@ -2930,6 +2952,11 @@ id<MTLCommandQueue> PeggleNativeQueue() {
 }
 
 void PeggleCommitNative(id<MTLCommandBuffer> cmd, id<MTLTexture> frame, uint32_t draws) {
+  [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    if (done.GPUEndTime > done.GPUStartTime)
+      rex_ios::SmoothPerfMs(rex_ios::g_perf_gpu_ms,
+                            float((done.GPUEndTime - done.GPUStartTime) * 1000.0));
+  }];
   const auto token = rex_ios::PrepareTrackedMetalCmd(cmd);
   [cmd commit];
   rex_ios::MarkCommittedMetalCmd(cmd, token);
@@ -2945,6 +2972,7 @@ RexIosPerfSnapshot rex_ios_get_perf_snapshot() {
   const auto gfb = rex::ui::Presenter::GetGuestFrameBreakdown();
   s.cpu_ms = gfb.active_work_ms;
   s.enc_ms = rex_ios::g_perf_enc_ms.load(std::memory_order_relaxed);
+  s.tex_ms = rex_ios::g_perf_tex_ms.load(std::memory_order_relaxed);
   s.gpu_ms = rex_ios::g_perf_gpu_ms.load(std::memory_order_relaxed);
   s.draws_per_frame = rex_ios::g_perf_draws.load(std::memory_order_relaxed);
   s.tex_uploads_per_frame = rex_ios::g_perf_tex_uploads.load(std::memory_order_relaxed);

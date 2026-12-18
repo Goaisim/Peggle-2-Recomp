@@ -3105,8 +3105,8 @@ extern "C" uint32_t GetActiveTargetFps() {
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
   const uint32_t hz = kFpsPresets[fps_idx].hz;
 #if REX_PLATFORM_IOS
-  if (hz == 30) return 30;
-  return hz == 40 || g_power_mode.load() || rex_ios_power_tag()[0] ? 40 : 60;
+  if (hz == 30 || (g_opt_low_power_scale.load() && rex_ios_power_tag()[0])) return 30;
+  return hz == 40 || g_power_mode.load() ? 40 : 60;
 #else
   if (g_power_mode.load(std::memory_order_relaxed)) return 40;
   // Select the SDK's guest-frame gate for high refresh displays. Explicit
@@ -3426,9 +3426,15 @@ extern "C" REX_FUNC(sub_8261FE50) {
   int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
   if (fps_idx < 0 || fps_idx >= kFpsCount) fps_idx = kDefaultTargetFpsIdx;
   int limiter_idx = g_opt_limiter.load(std::memory_order_relaxed);
-  const bool is_uncapped = !REX_PLATFORM_IOS && !g_power_mode.load(std::memory_order_relaxed) &&
+#if REX_PLATFORM_IOS
+  // CADisplayLink owns presentation. The SDK duplicate-frame gate can otherwise
+  // discard a fresh Metal texture and wait 33.333 ms for its next paint.
+  rex::ui::Presenter::SetUncappedPresent(true);
+#else
+  const bool is_uncapped = !g_power_mode.load(std::memory_order_relaxed) &&
       (fps_idx == kFpsUncapped || limiter_idx == kLimiterUncapped);
   rex::ui::Presenter::SetUncappedPresent(is_uncapped);
+#endif
 
   const uint32_t target_hz = GetActiveTargetFps();
   uint32_t interval = (vsync == kVSyncOn) ? 1 : 0;
@@ -3463,7 +3469,7 @@ extern "C" REX_FUNC(sub_8261FE50) {
 
   int res_idx = g_opt_res.load(std::memory_order_relaxed);
 #if REX_PLATFORM_IOS
-  const bool cooler = g_power_mode.load() || rex_ios_power_tag()[0];
+  const bool cooler = g_power_mode.load() || (g_opt_low_power_scale.load() && rex_ios_power_tag()[0]);
   static int was_cooler = -1;
   if (int(cooler) != was_cooler) {
     peggle2::hd::GetHdTexturePack().PausePrewarm(cooler);
@@ -4959,10 +4965,16 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 #if REX_PLATFORM_IOS
         (void)minimal;
         const RexIosPerfSnapshot ios_perf = rex_ios_get_perf_snapshot();
-        ImGui::Text("%s Perf: CPU=%.2f Enc=%.2f GPU=%.2f Draws=%u TexUp=%u Scale=%.2fx Therm=%s", rex_ios_power_tag(),
-                    ios_perf.cpu_ms, ios_perf.enc_ms, ios_perf.gpu_ms,
-                    ios_perf.draws_per_frame, ios_perf.tex_uploads_per_frame,
-                    ren_scale, rex_ios_get_thermal_state_name());
+        const bool native = rex::ui::Presenter::IsBypassXenosPm4();
+        const auto nt = rex::ui::Presenter::GetNativeRendererTelemetry();
+        ImGui::Text("ms Guest %.1f | Rec %.1f | Tex %.1f | GPU %.1f | XenosBypass=%s",
+                    ios_perf.cpu_ms, native ? nt.native_cpu_ms : ios_perf.enc_ms,
+                    native ? peggle2::native_renderer::TextureCpuMs() : ios_perf.tex_ms,
+                    ios_perf.gpu_ms, native ? "ON" : "OFF");
+        ImGui::Text("%s%s%u Hz  %u draws  %.2fx  %s", rex_ios_power_tag(),
+                    g_opt_low_power_scale.load() && rex_ios_power_tag()[0] ? " AUTO " : " ",
+                    GetActiveTargetFps(), ios_perf.draws_per_frame, ren_scale,
+                    rex_ios_get_thermal_state_name());
 #else
         const auto gfb = rex::ui::Presenter::GetGuestFrameBreakdown();
         const char* api_name = GetActiveGraphicsApiName();
@@ -5556,8 +5568,8 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 #if REX_PLATFORM_IOS
       // 15. Automatic 0.75x Render Resolution in Low Power Mode / Thermal Throttle
       int lp_idx = g_opt_low_power_scale.load(std::memory_order_relaxed);
-      const char* lp_names[2] = { "Off (Native 720p)", "On (Auto 0.75x)" };
-      draw_option(14, "Low Power 0.75x:", lp_names[lp_idx ? 1 : 0], [](int dir) {
+      const char* lp_names[2] = { "Off (Target Hz)", "On (Auto 30Hz / 0.75x)" };
+      draw_option(14, "Low Power & Thm:", lp_names[lp_idx ? 1 : 0], [](int dir) {
         (void)dir;
         int cur = g_opt_low_power_scale.load(std::memory_order_relaxed);
         g_opt_low_power_scale.store(cur ? 0 : 1, std::memory_order_relaxed);
@@ -5994,7 +6006,7 @@ void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
   hd_pack.SetSearchPaths(std::move(asset_roots));
   hd_pack.SetEnabled(g_opt_art_pack.load(std::memory_order_relaxed) == 0);
 #if REX_PLATFORM_IOS
-  hd_pack.PausePrewarm(g_power_mode.load() || rex_ios_power_tag()[0]);
+  hd_pack.PausePrewarm(g_power_mode.load() || (g_opt_low_power_scale.load() && rex_ios_power_tag()[0]));
 #endif
   hd_pack.EnsureLoaded();
   rex::graphics::SetHostTextureOverrideProvider(&hd_pack);

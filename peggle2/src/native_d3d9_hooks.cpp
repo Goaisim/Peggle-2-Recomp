@@ -73,6 +73,9 @@ constexpr uint8_t kUsagePositionT = 9;
 constexpr uint8_t kUsageTexCoord = 5;
 
 inline bool IsNativeDiagEnabled() noexcept {
+#if REX_PLATFORM_IOS
+  return false;
+#else
   static const bool s_diag = []() noexcept {
 #ifdef _WIN32
     char* buf = nullptr;
@@ -86,6 +89,7 @@ inline bool IsNativeDiagEnabled() noexcept {
 #endif
   }();
   return s_diag;
+#endif
 }
 
 inline uint32_t GetNativeDiagFrame() noexcept {
@@ -571,10 +575,7 @@ class NativeD3D9StateTracker {
         pending_clear_[0] = r; pending_clear_[1] = g;
         pending_clear_[2] = b; pending_clear_[3] = a;
         if (!frame_begun_ && renderer_.is_ready()) {
-          renderer_.BeginFrame(r, g, b, a);
-          renderer_.SetViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3],
-                                viewport_[4], viewport_[5]);
-          frame_begun_ = true;
+          EnsureFrameStarted();
         } else if (frame_begun_) {
           renderer_.SetClearColor(r, g, b, a);
         }
@@ -609,7 +610,7 @@ class NativeD3D9StateTracker {
       }
       if (base_addr != 0u && !is_swap_tex) {
         RecordResolvedRtBase(base_addr);
-        if (main_rt0_ != 0u && rt0_ != 0u && rt0_ != main_rt0_) {
+        if (!frame_skipped_ && main_rt0_ != 0u && rt0_ != 0u && rt0_ != main_rt0_) {
           renderer_.CaptureUISurface(rt0_, base_addr, rw, rh);
         }
       }
@@ -693,12 +694,11 @@ class NativeD3D9StateTracker {
         return;
       }
     }
+    EnsureFrameStarted();
     if (!frame_begun_) {
-      renderer_.BeginFrame(pending_clear_[0], pending_clear_[1], pending_clear_[2],
-                           pending_clear_[3]);
-      renderer_.SetViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3],
-                            viewport_[4], viewport_[5]);
-      frame_begun_ = true;
+      frame_skipped_ = false;
+      frame_wrote_alpha_mask_ = false;
+      return;
     }
     if (IsNativeDiagEnabled() &&
         (frame_counter_ < 3u || frame_counter_ == 300u || frame_counter_ == 1200u)) {
@@ -718,6 +718,7 @@ class NativeD3D9StateTracker {
 
   void NotifyToggle() {
     std::lock_guard<std::mutex> lock(mutex_);
+    frame_skipped_ = false;
     const bool want = IsNativeRendererActive();
     if (!want) {
       was_active_.store(false, std::memory_order_release);
@@ -801,8 +802,11 @@ class NativeD3D9StateTracker {
   void EnsureFrameStarted() {
     if (!renderer_.is_ready() && !renderer_.Initialize(false)) return;
     if (!frame_begun_ && renderer_.is_ready()) {
-      renderer_.BeginFrame(pending_clear_[0], pending_clear_[1], pending_clear_[2],
-                           pending_clear_[3]);
+      if (frame_skipped_ || !renderer_.BeginFrame(pending_clear_[0], pending_clear_[1],
+                                                   pending_clear_[2], pending_clear_[3])) {
+        frame_skipped_ = true;
+        return;
+      }
       renderer_.SetViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3],
                             viewport_[4], viewport_[5]);
       frame_begun_ = true;
@@ -1327,6 +1331,7 @@ class NativeD3D9StateTracker {
   std::mutex mutex_;
   std::atomic<bool> was_active_{false};
   bool frame_begun_ = false;
+  bool frame_skipped_ = false;
   bool frame_wrote_alpha_mask_ = false;
   uint32_t frame_counter_ = 0;
   float pending_clear_[4]{0.0f, 0.0f, 0.0f, 1.0f};

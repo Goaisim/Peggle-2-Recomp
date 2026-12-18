@@ -828,7 +828,12 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   layer.framebufferOnly = YES;
   layer.presentsWithTransaction = NO;
-  layer.maximumDrawableCount = 2;
+  layer.maximumDrawableCount = 3;
+  layer.opaque = YES;
+  CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  layer.colorspace = srgb;
+  CGColorSpaceRelease(srgb);
+  layer.wantsExtendedDynamicRangeContent = NO;
   g_metal_view = _metalView;
   g_metal_layer = layer;
   g_root_vc = self;
@@ -1873,8 +1878,8 @@ bool rex_ios_is_low_power_075x_active() {
 }
 
 const char* rex_ios_power_tag() {
-  if (g_thermal_throttle_active.load(std::memory_order_relaxed)) return "THERMAL";
-  return g_low_power_mode_active.load(std::memory_order_relaxed) ? "LPM" : "";
+  if (g_low_power_mode_active.load(std::memory_order_relaxed)) return "OS LPM";
+  return g_thermal_throttle_active.load(std::memory_order_relaxed) ? "THERMAL" : "";
 }
 
 @interface PeggleAppDelegate : UIResponder <UIApplicationDelegate>
