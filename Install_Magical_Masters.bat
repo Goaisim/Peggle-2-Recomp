@@ -18,15 +18,14 @@ if defined RECOMPLAUNCHER_DATA (
     set "PORTABLE_DIR=%MM_DIR%\.portable"
 )
 
-if exist "%BOOTSTRAP_PS1%" (
-    where powershell >nul 2>&1
-    if %errorlevel%==0 (
-        powershell -NoProfile -ExecutionPolicy Bypass -File "%BOOTSTRAP_PS1%" -PortableDir "%PORTABLE_DIR%" -ScriptDir "%MM_DIR%"
-    )
-)
+set "PROBE=%PORTABLE_DIR%\.write-%RANDOM%-%RANDOM%"
+mkdir "%PROBE%" 2>nul && (rmdir "%PROBE%") || set "PORTABLE_DIR=%LOCALAPPDATA%\Peggle2Recomp\portable"
+set "PEGGLE_PORTABLE_DIR=%PORTABLE_DIR%"
+if /i "%~1"=="--check-tools" set "GUI_PY=%MM_DIR%\bootstrap_tools.py"
 
-if exist "%PORTABLE_DIR%\ffmpeg\ffmpeg.exe" set "PATH=%PORTABLE_DIR%\ffmpeg;%PATH%"
-if exist "%PORTABLE_DIR%\vgmstream\vgmstream-cli.exe" set "PATH=%PORTABLE_DIR%\vgmstream;%PATH%"
+if not exist "%PORTABLE_DIR%\python\python.exe" if exist "%BOOTSTRAP_PS1%" (
+    where powershell >nul 2>&1 && powershell -NoProfile -ExecutionPolicy Bypass -File "%BOOTSTRAP_PS1%" -PortableDir "%PORTABLE_DIR%" -ScriptDir "%MM_DIR%"
+)
 
 if exist "%PORTABLE_DIR%\python\python.exe" (
     "%PORTABLE_DIR%\python\python.exe" "%GUI_PY%" %*

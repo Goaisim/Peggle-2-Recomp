@@ -21,10 +21,14 @@ GUID = bytes.fromhex('D242E147BA368D4D88FC61654F8C836C')
 
 def _portable_tool_candidates(subpath):
     roots = []
+    if os.getenv('PEGGLE_PORTABLE_DIR'):
+        roots.append(os.environ['PEGGLE_PORTABLE_DIR'])
     rl = os.environ.get('RECOMPLAUNCHER_DATA', '').strip()
     if rl:
         roots.append(os.path.join(rl, 'tools_portable'))
     roots.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.portable'))
+    if os.getenv('LOCALAPPDATA'):
+        roots.append(os.path.join(os.environ['LOCALAPPDATA'], 'Peggle2Recomp', 'portable'))
     return [os.path.join(r, *subpath) for r in roots]
 
 

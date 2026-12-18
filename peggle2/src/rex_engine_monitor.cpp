@@ -1054,7 +1054,7 @@ PageFingerprint ComputePageFingerprintLocked() {
                      (bar_sel_wide.green_frac >= 0.01f || bar_sel_wide.ui_frac() >= 0.08f ||
                       bar_sel_wide.avg_g > bar_sel_wide.avg_r + 8.0f);
   fp.has_bottom_bar = fp.has_teal_strip || fp.has_back_pill;
-  if (!fp.has_bottom_bar) {
+  {
     const auto back = SampleRegionColorsLocked(0.355f, 0.875f, 0.397f, 0.937f);
     const auto next = SampleRegionColorsLocked(0.754f, 0.875f, 0.793f, 0.937f);
     fp.has_results = back.red_frac > 0.10f && next.green_frac > 0.10f &&
@@ -1096,6 +1096,15 @@ PageFingerprint ComputePageFingerprintLocked() {
   const auto badge = SampleRegionColorsLocked(0.693f, 0.645f, 0.733f, 0.730f);
   if (fp.has_bottom_bar && badge.green_frac > 0.25f && obj_box.avg_luma < 140 &&
       obj_box.avg_b > obj_box.avg_r + 20 && tl.avg_b > 150) fp.has_level_board = true;
+  // Completed objectives replace the green A badge with a dark seal.
+  if (fp.has_bottom_bar && !fp.has_costume_btn &&
+      obj_box.avg_luma < 145 && obj_box.avg_b > obj_box.avg_r + 20) {
+    const auto heading = SampleRegionColorsLocked(0.45f, 0.025f, 0.74f, 0.115f);
+    const auto panel = SampleRegionColorsLocked(0.45f, 0.78f, 0.75f, 0.81f);
+    const auto strip = SampleRegionColorsLocked(0.46f, 0.12f, 0.72f, 0.14f);
+    if (strip.avg_luma < 95 && heading.gold_frac > 0.03f && panel.avg_b > panel.avg_r + 25 &&
+        panel.avg_luma > obj_box.avg_luma + 15) fp.has_level_board = true;
+  }
   return fp;
 }
 
@@ -1410,7 +1419,7 @@ RexScreenId ClassifyPageFromPixelsLocked(const PageFingerprint& fp) {
     return SCREEN_UNKNOWN;
   }
 
-  if (fp.has_costume_btn) {
+  if (fp.has_costume_btn && !fp.has_level_board) {
     return fp.has_green_p2_pillar ? SCREEN_MP_LOCAL_DUEL : SCREEN_MASTER_SELECT;
   }
   if (fp.has_level_board) {
@@ -1443,10 +1452,13 @@ void AppendDynamicAdventureBoxesLocked() {
   // Mountain Highs as Peggle Institute and shifting LEVELS onto Berg's card / TRIALS onto LEVELS.
   const RegionColorStats inst_probe = SampleRegionColorsLocked(0.170f, 0.470f, 0.220f, 0.670f);
   const float blue_or_gold_ratio = inst_probe.gold_frac + inst_probe.btn_blue_frac;
-  const auto right_card = SampleRegionColorsLocked(0.79f, 0.50f, 0.86f, 0.63f);
-  const auto right_title = SampleRegionColorsLocked(0.80f, 0.38f, 0.99f, 0.42f);
-  const bool no_right_card = right_card.btn_blue_frac + right_card.gold_frac < 0.20f &&
-                             right_title.avg_luma > 125;
+  // At 640x360 the next card's buttons center on x=527 and 599.
+  // Jimmy's blue button and the dark padlock can both miss the gold probe.
+  const auto levels = SampleRegionColorsLocked(0.785f, 0.495f, 0.86f, 0.645f);
+  const auto trials = SampleRegionColorsLocked(0.90f, 0.50f, 0.965f, 0.63f);
+  const auto title = SampleRegionColorsLocked(0.80f, 0.375f, 0.98f, 0.42f);
+  const bool no_right_card = levels.btn_blue_frac + levels.gold_frac < 0.20f &&
+      trials.btn_blue_frac < 0.20f && title.avg_luma > 125;
 
   bool is_peggle_institute = (s_adv_world_idx == 0);
   if (blue_or_gold_ratio > 0.45f) {
@@ -1469,8 +1481,8 @@ void AppendDynamicAdventureBoxesLocked() {
   }
   if (!no_right_card) {
     static constexpr CanonicalBoxSpec right[] = {
-        {0.770f, 0.460f, 0.875f, 0.680f, 0, 2, kCandNavigable, "ADV_NEXT_LEVELS"},
-        {0.885f, 0.460f, 0.990f, 0.680f, 0, 3, kCandNavigable, "ADV_NEXT_TRIALS"},
+        {0.778f, 0.475f, 0.869f, 0.660f, 0, 2, kCandNavigable, "ADV_NEXT_LEVELS"},
+        {0.891f, 0.475f, 0.981f, 0.660f, 0, 3, kCandNavigable, "ADV_NEXT_TRIALS"},
     };
     AppendCanonicalBoxesLocked(right, std::size(right));
   }
@@ -1748,6 +1760,18 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
     const bool settled =
         (g_sw_status.motion_pct <= 12.0f) && !IsFullScreenFadeLocked() &&
         !IsWhiteSplashCornersLocked();
+    // Turret ticks stop throughout Extreme Fever. Ignore automatic page
+    // watches until Results appears, but keep explicit Start actionable.
+    const bool post_shot = s_current_screen == SCREEN_GAMEPLAY && !curr_fp.has_results &&
+                           !(s_transition_pending && (s_pending_action_mask & 0x0010));
+    if (post_shot) {
+      s_page_watch_active = false;
+      s_transition_pending = false;
+    }
+    if (s_current_screen == SCREEN_PAUSE_MENU && DetectModalDialogLocked() == 2) {
+      s_page_watch_active = s_transition_pending = false;
+      SetLockedScreenLocked(EnterModalPopupLocked(SCREEN_PAUSE_MENU, 2));
+    }
     if (s_page_watch_active && !gameplay_ticking) {
       if (!settled) {
         // Extend watch window during camera pans / fades (capped at 3.5s) so transition settles cleanly.
@@ -1832,7 +1856,7 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
     }
 
     // Any-tick delayed MODAL OK / Yes-No popup auto-enter & auto-exit (when not in active click watch).
-    if (!gameplay_ticking && !s_transition_pending && s_current_screen != SCREEN_BOOT) {
+    if (!post_shot && !gameplay_ticking && !s_transition_pending && s_current_screen != SCREEN_BOOT) {
       if (s_current_screen != SCREEN_MODAL_OK_POPUP) {
         if (const int mk = DetectModalDialogLocked(); mk != 0) {
           SetLockedScreenLocked(EnterModalPopupLocked(s_current_screen, mk));
@@ -1875,15 +1899,14 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
       SetLockedScreenLocked(SCREEN_GAMEPLAY);
     } else if (!gameplay_ticking && settled && curr_fp.has_results && !s_transition_pending) {
       SetLockedScreenLocked(SCREEN_RESULTS);
-    } else if (!gameplay_ticking && settled && !s_transition_pending &&
+    } else if (!post_shot && !gameplay_ticking && settled && !s_transition_pending &&
                curr_fp.has_bottom_bar && !s_fp_change_streak &&
                s_current_screen != SCREEN_BOOT && s_current_screen != SCREEN_MODAL_OK_POPUP) {
-      if (curr_fp.has_level_board && !curr_fp.has_costume_btn) {
+      if (curr_fp.has_level_board) {
         SetLockedScreenLocked(SCREEN_LEVEL_SELECT);
       } else if (curr_fp.has_adventure_sign && !curr_fp.has_costume_btn) {
         SetLockedScreenLocked(SCREEN_ADVENTURE_CAROUSEL);
-      } else if ((s_current_screen == SCREEN_GAMEPLAY && curr_fp.has_bottom_bar) ||
-                 s_current_screen == SCREEN_PAUSE_MENU ||
+      } else if (s_current_screen == SCREEN_PAUSE_MENU ||
                  s_current_screen == SCREEN_UNKNOWN || s_current_screen == SCREEN_TITLE) {
         const auto page = ClassifyPageFromPixelsLocked(curr_fp);
         if (page != SCREEN_UNKNOWN) SetLockedScreenLocked(page);
@@ -1900,6 +1923,8 @@ void BuildAndScoreCandidatesLocked(const RexGpuUiMonitorSnapshotMirror& gpu, uin
         s_current_screen == SCREEN_MASTER_SELECT;
     g_sw_status.in_transition = s_current_screen != SCREEN_GAMEPLAY &&
         (s_transition_pending || !settled || (needs_footer && !curr_fp.has_bottom_bar) ||
+         (s_current_screen == SCREEN_PAUSE_MENU &&
+          (!HasPauseMenuStackLocked() || curr_fp.is_bottom_bar_dimmed)) ||
          (s_current_screen == SCREEN_RESULTS && !curr_fp.has_results) ||
          (s_fp_change_streak && curr_fp.has_bottom_bar != s_fp_baseline.has_bottom_bar));
     if (g_sw_status.in_transition || s_current_screen == SCREEN_GAMEPLAY) {

@@ -133,6 +133,14 @@ class InstallerApp:
         ttk.Label(dep_frame, textvariable=self.var_deps, wraplength=600, justify='left').pack(side='left', fill='x', expand=True)
         self.btn_install_deps = ttk.Button(dep_frame, text='Install Missing Packages', command=self._install_missing_deps)
         self.btn_install_deps.pack(side='right', padx=(8, 0))
+        self.ffmpeg = ''
+        self.skip_media = tk.BooleanVar()
+        media = ttk.Frame(main)
+        media.pack(fill='x')
+        ttk.Button(media, text='Browse for local ffmpeg.exe...',
+                   command=self._browse_ffmpeg).pack(side='left')
+        ttk.Checkbutton(media, text='Skip video/audio transcode (omit videos, sound and music)',
+                        variable=self.skip_media).pack(side='left', padx=8)
 
         # Sources frame
         src_frame = ttk.LabelFrame(main, text='2. Game Sources & Output', padding=8)
@@ -204,8 +212,14 @@ class InstallerApp:
         self.log.see('end')
         self.log.configure(state='disabled')
 
+    def _browse_ffmpeg(self):
+        path = filedialog.askopenfilename(title='Choose FFmpeg', filetypes=[('FFmpeg', 'ffmpeg.exe'), ('All files', '*')])
+        if path:
+            self.ffmpeg = path
+            self._refresh_deps()
+
     def _refresh_deps(self):
-        deps = mm_build._check_dependencies()
+        deps = mm_build._check_dependencies(self.ffmpeg)
         parts = []
         missing = []
         for label, pkg_name in (
@@ -232,7 +246,9 @@ class InstallerApp:
         vgm_ok, vgm = deps.get('vgmstream-cli', (False, None))
         if not vgm_ok:
             vgm = None
-        ff_note = 'ffmpeg: OK' if ff_ok else 'ffmpeg: MISSING (install ffmpeg for PS4 ATRAC9 music/SFX)'
+        ff_note = f'ffmpeg: {ff_path}' if ff_ok else 'ffmpeg: missing (browse or skip media)'
+        if not ff_ok and os.name == 'nt':
+            ff_note += ' - automatic download on build'
         if not ff_ok and vgm:
             ff_note += f' (vgmstream-cli found at {vgm})'
         elif vgm:
@@ -351,18 +367,42 @@ class InstallerApp:
             '--out', out,
             '--jobs', str(max(1, int(self.var_jobs.get()))),
         ]
+        need_tools = False
         if not self.var_do_mod.get():
             cmd.append('--skip-mod')
+        elif self.skip_media.get():
+            content = [c for c in mm_build.DEFAULT_CONTENT.split(',') if c not in ('videos', 'sound', 'music')]
+            cmd.extend(['--content', ','.join(content)])
+        elif self.ffmpeg:
+            cmd.extend(['--ffmpeg', self.ffmpeg])
+        elif os.name == 'nt':
+            need_tools = True
         if not self.var_do_hd.get():
             cmd.append('--skip-hd')
 
         self._set_busy(True)
         self.progress['value'] = 0
+        self._cancel_requested = False
         self.var_progress.set('Starting...')
         self._append_log(f'\n$ {" ".join(cmd)}\n')
 
         def worker():
             try:
+                if need_tools:
+                    import bootstrap_tools as tools
+                    deps = mm_build._check_dependencies()
+                    def log(line):
+                        self._queue.put(('log', line))
+                    if not deps['ffmpeg'][0]:
+                        path = tools.install('ffmpeg', 'ffmpeg.exe', tools.FFMPEG, log)
+                        if not path:
+                            raise RuntimeError('Browse for local ffmpeg.exe or select Skip video/audio transcode.')
+                        cmd.extend(['--ffmpeg', str(path)])
+                    if not self._cancel_requested and not deps['vgmstream-cli'][0]:
+                        tools.install('vgmstream', 'vgmstream-cli.exe', tools.VGMSTREAM, log)
+                if self._cancel_requested:
+                    self._queue.put(('build_done', 1))
+                    return
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -382,6 +422,7 @@ class InstallerApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _cancel_build(self):
+        self._cancel_requested = True
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
             self._append_log('\n[Cancelled by user]\n')

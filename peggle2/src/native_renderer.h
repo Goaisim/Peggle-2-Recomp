@@ -25,6 +25,7 @@ enum RendererModeOption {
 void SetRendererMode(int mode) noexcept;
 int GetRendererMode() noexcept;
 bool IsNativeRendererActive() noexcept;
+float TextureCpuMs() noexcept;
 
 void SetResolutionScaleOption(int res_opt) noexcept;
 void SetWindowPhysicalSize(uint32_t width, uint32_t height) noexcept;

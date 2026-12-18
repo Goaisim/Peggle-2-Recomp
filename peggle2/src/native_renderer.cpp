@@ -94,6 +94,10 @@ bool CopyLatestFrameRgba8(uint64_t& in_out_seq, uint32_t& out_w, uint32_t& out_h
 }
 #endif
 
+static std::atomic<float> texture_cpu_ms{0};
+static thread_local uint64_t texture_ns = 0;
+float TextureCpuMs() noexcept { return texture_cpu_ms.load(std::memory_order_relaxed); }
+
 namespace detail {
 
 namespace {
@@ -885,6 +889,9 @@ void ComputeTargetAndOutputResolution(uint32_t& out_render_w, uint32_t& out_rend
     out_final_w = out_render_w;
     out_final_h = out_render_h;
   }
+#if !REX_PLATFORM_IOS
+  out_use_fsr = out_use_fsr && (out_final_w > out_render_w || out_final_h > out_render_h);
+#endif
 }
 
 NativeRenderer& GetGlobalRenderer() noexcept {
@@ -1086,10 +1093,6 @@ bool NativeRenderer::CreateOffscreenTargetsAndFallback() {
 bool NativeRenderer::ResizeRenderTargets(uint32_t new_render_w, uint32_t new_render_h,
                                          uint32_t new_out_w, uint32_t new_out_h,
                                          bool need_fsr_easu, bool need_fsr_rcas) {
-  for (auto& slot : async_slots_) {
-    DrainCompletedSlot(slot, true);
-  }
-
   const bool need_offscreen_resize =
       !offscreen_color_ || !offscreen_depth_ ||
       target_width_ != new_render_w || target_height_ != new_render_h;
@@ -1103,6 +1106,10 @@ bool NativeRenderer::ResizeRenderTargets(uint32_t new_render_w, uint32_t new_ren
     return true;
   }
 
+  // BeginFrame calls this every tick. Only wait before replacing targets.
+  for (uint32_t i = 0; i < kAsyncReadbackSlots; ++i) {
+    DrainCompletedSlot(async_slots_[(next_slot_ + i) % kAsyncReadbackSlots], true);
+  }
   target_width_ = new_render_w;
   target_height_ = new_render_h;
   output_width_ = new_out_w;
@@ -1395,8 +1402,12 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
 #else
   const bool need_easu = want_fsr && (want_ow > want_rw || want_oh > want_rh);
   if (!ResizeRenderTargets(want_rw, want_rh, want_ow, want_oh, need_easu, want_fsr)) {
+    rex::ui::Presenter::SetBypassXenosPm4(false);
+    rex::ui::Presenter::SetScreenWatcherPaused(false);
     return false;
   }
+  // Claim the frame before the guest submits its first PM4 draw.
+  rex::ui::Presenter::SetBypassXenosPm4(true);
 #endif
 
   // Invalidate cached textures immediately if Art Pack (PS4 1080p HD <-> Xbox 360) toggled live.
@@ -1415,6 +1426,7 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
   frame_fallback_draws_ = 0;
   frame_uploaded_const_bytes_ = 0;
   frame_cpu_ns_ = 0;
+  texture_ns = 0;
   queued_draws_.clear();
   resolved_job_count_ = 0;
   queued_draws_.reserve(512);
@@ -1517,10 +1529,7 @@ bool NativeRenderer::EnqueueAuxDraw(std::vector<QueuedDraw>& dst_list, const UIV
   }
 
   const uint32_t vs_off = static_cast<uint32_t>(staging_consts_.size());
-  staging_consts_.resize(vs_off + sizeof(Pass1VSConst) + sizeof(Pass1PSConst));
-  std::memcpy(staging_consts_.data() + vs_off, &vs_const, sizeof(Pass1VSConst));
   const uint32_t ps_off = vs_off + sizeof(Pass1VSConst);
-  std::memcpy(staging_consts_.data() + ps_off, &ps_const, sizeof(Pass1PSConst));
 
   QueuedDraw qd{};
   qd.vb_offset = vb_align;
@@ -1575,10 +1584,12 @@ bool NativeRenderer::EnqueueAuxDraw(std::vector<QueuedDraw>& dst_list, const UIV
         prev.index_count += index_count;
       }
       prev.vertex_count += vertex_count;
-      staging_consts_.resize(vs_off);
       return true;
     }
   }
+  staging_consts_.resize(ps_off + sizeof(Pass1PSConst));
+  std::memcpy(staging_consts_.data() + vs_off, &vs_const, sizeof(Pass1VSConst));
+  std::memcpy(staging_consts_.data() + ps_off, &ps_const, sizeof(Pass1PSConst));
   dst_list.push_back(qd);
   return true;
 }
@@ -1736,6 +1747,12 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
                                                              const uint32_t f[6],
                                                              GuestTextureDebugInfo* out_info,
                                                              uint32_t guest_tex_addr) {
+#if !REX_PLATFORM_IOS
+  struct TextureTimer {
+    uint64_t start = NowNs();
+    ~TextureTimer() { texture_ns += NowNs() - start; }
+  } timer;
+#endif
   Texture* fallback = fallback_checker_tex_ ? fallback_checker_tex_ : white_texture_;
   GuestTextureDebugInfo local_info{};
   local_info.guest_tex_addr = guest_tex_addr;
@@ -1816,6 +1833,43 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
     if (!atlas.rgba.empty()) {
       ComputeStatsOnRgba8(atlas.rgba, atlas.hd_width, atlas.hd_height, luma, chroma, mono);
       return UploadTexture(atlas.hd_width, atlas.hd_height, atlas.rgba);
+    }
+#else
+    const uint32_t w = atlas.hd_width, h = atlas.hd_height;
+    const size_t bytes = size_t((w + 3) / 4) * ((h + 3) / 4) * 16;
+    if (atlas.data.size() < bytes) return nullptr;
+    constexpr auto format = SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
+    if (w % 4 == 0 && h % 4 == 0 && SDL_GPUTextureSupportsFormat(
+            device_, format, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
+      SDL_GPUTextureCreateInfo info{};
+      info.type = SDL_GPU_TEXTURETYPE_2D;
+      info.format = format;
+      info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+      info.width = w;
+      info.height = h;
+      info.layer_count_or_depth = info.num_levels = 1;
+      info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+      if (Texture* tex = SDL_CreateGPUTexture(device_, &info)) {
+        // Preserve the shader's monochrome test with the same sparse sample grid.
+        std::vector<uint8_t> block;
+        tex_decode_scratch_.clear();
+        const uint32_t sx = std::max(1u, w / 16), sy = std::max(1u, h / 16);
+        for (uint32_t y = 0; y < h; y += sy) {
+          for (uint32_t x = 0; x < w; x += sx) {
+            const size_t index = size_t(y / 4) * (w / 4) + x / 4;
+            DecodeTightBc3Rgba8(atlas.data.data() + index * 16, 4, 4, block);
+            const auto p = block.begin() + ((y % 4) * 4 + x % 4) * 4;
+            tex_decode_scratch_.insert(tex_decode_scratch_.end(), p, p + 4);
+          }
+        }
+        ComputeStatsOnRgba8(tex_decode_scratch_, (w + sx - 1) / sx, (h + sy - 1) / sy,
+                            luma, chroma, mono);
+        const auto offset = static_cast<uint32_t>((tex_upload_staging_.size() + 15u) & ~15u);
+        tex_upload_staging_.resize(offset + bytes);
+        std::memcpy(tex_upload_staging_.data() + offset, atlas.data.data(), bytes);
+        pending_tex_uploads_.push_back({tex, w, h, offset, false});
+        return tex;
+      }
     }
 #endif
     DecodeTightBc3Rgba8(atlas.data.data(), atlas.hd_width, atlas.hd_height, tex_decode_scratch_);
@@ -2346,12 +2400,16 @@ void NativeRenderer::EndFrameAndPresent() {
     FlushPendingTextureReleases();
     PublishTelemetry(true, true, false, "GPU device/pipelines not ready");
     rex::ui::Presenter::SetBypassXenosPm4(false);
+    rex::ui::Presenter::SetScreenWatcherPaused(false);
     return;
   }
 
   const uint64_t submit_begin_ns = NowNs();
-  for (auto& slot : async_slots_) {
+  // Publish in submission order even when several downloads finish together.
+  for (uint32_t i = 0; i < kAsyncReadbackSlots; ++i) {
+    auto& slot = async_slots_[(next_slot_ + i) % kAsyncReadbackSlots];
     DrainCompletedSlot(slot, false);
+    if (slot.fence) break;
   }
 
   AsyncFrameSlot* idle_slot = nullptr;
@@ -2398,6 +2456,7 @@ void NativeRenderer::EndFrameAndPresent() {
     FlushPendingTextureReleases();
     PublishTelemetry(true, true, false, "SDL_AcquireGPUCommandBuffer failed");
     rex::ui::Presenter::SetBypassXenosPm4(false);
+    rex::ui::Presenter::SetScreenWatcherPaused(false);
     return;
   }
 
@@ -2448,7 +2507,7 @@ void NativeRenderer::EndFrameAndPresent() {
   }
   // Keep texture uploads and offscreen resolves alive across dropped frames.
   // Skip only the disposable main pass, FSR and preview download.
-  if (GetActiveTargetFps() == 40 && frame_counter_ % 3 == 0 &&
+  if ((!idle_slot || (GetActiveTargetFps() == 40 && frame_counter_ % 3 == 0)) &&
       rex::ui::Presenter::IsBypassXenosPm4() && frame_pass1_draws_ != 0) {
     SDL_SubmitGPUCommandBuffer(cmd);
     FlushPendingTextureReleases();
@@ -2478,6 +2537,7 @@ void NativeRenderer::EndFrameAndPresent() {
   uint32_t final_w = target_width_;
   uint32_t final_h = target_height_;
   const bool use_fsr = (g_tex_upscale_opt.load(std::memory_order_relaxed) == 2) &&
+                         (output_width_ > target_width_ || output_height_ > target_height_) &&
                        pipe_fsr_rcas_ != nullptr && fsr_output_color_ != nullptr;
   if (use_fsr) {
     const float sharp = g_fsr_sharp_stops.load(std::memory_order_relaxed);
@@ -2565,15 +2625,17 @@ void NativeRenderer::EndFrameAndPresent() {
   queued_draws_.clear();
   FlushPendingTextureReleases();
 
+  texture_cpu_ms.store(float(texture_ns) * 1e-6f, std::memory_order_relaxed);
   const float decode_ms = static_cast<float>(static_cast<double>(frame_cpu_ns_) / 1'000'000.0);
   const float submit_ms =
       static_cast<float>(static_cast<double>(NowNs() - submit_begin_ns) / 1'000'000.0);
   smoothed_cpu_ms_ = (smoothed_cpu_ms_ <= 0.0f) ? decode_ms : (smoothed_cpu_ms_ * 0.8f + decode_ms * 0.2f);
   smoothed_gpu_ms_ = (smoothed_gpu_ms_ <= 0.0f) ? submit_ms : (smoothed_gpu_ms_ * 0.8f + submit_ms * 0.2f);
 
-  const bool bypass = is_ready() && (frame_pass1_draws_ > 0u);
+  // A clear-only transition is a valid native frame, not a renderer failure.
+  const bool bypass = is_ready() && (frame_pass1_draws_ > 0u || frame_fallback_draws_ == 0u);
   const char* reason = !is_ready() ? "GPU pipelines not ready"
-                                   : (frame_pass1_draws_ == 0u ? "waiting for native draws > 0" : "");
+                      : (!bypass ? "native draws failed" : "");
   rex::ui::Presenter::SetBypassXenosPm4(bypass);
   // Native publishes from the same download as the preview. Never let the
   // empty Xenos render target overwrite it, even during controller replays.

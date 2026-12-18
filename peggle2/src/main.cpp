@@ -1294,6 +1294,7 @@ static std::atomic<float> g_telemetry_host_fps{60.0f};
 static std::atomic<float> g_telemetry_sim_fps{60.0f};
 static std::atomic<float> g_telemetry_host_p99_ms{16.67f};
 static std::atomic<float> g_telemetry_host_max_ms{16.67f};
+static std::atomic<float> g_guest_median_ms{0};
 static std::atomic<float> g_telemetry_guest_p99_ms{16.67f};
 static std::atomic<float> g_telemetry_guest_max_ms{16.67f};
 static std::atomic<int16_t> g_telemetry_stick_lx{0};
@@ -1931,6 +1932,10 @@ static void RunColliderSelfCheck() {
     rex_monitor::GetScreenWatcherState(st, cands);
     TC_ASSERT(st.screen_id == SCREEN_ADVENTURE_CAROUSEL && cands.size() == 8 &&
               std::strcmp(cands[0].name, "ADV_PREV_WORLD") == 0);
+    TC_ASSERT(std::strcmp(cands[4].name, "ADV_NEXT_LEVELS") == 0 &&
+              cands[4].x0 > 0.77f && cands[4].x0 < 0.82f && cands[4].x1 > 0.82f);
+    TC_ASSERT(std::strcmp(cands[5].name, "ADV_NEXT_TRIALS") == 0 &&
+              cands[5].x0 < 0.94f && cands[5].x1 > 0.94f);
     auto gap_hover = rex_monitor::StepMenuFocusServo(0.18f, 0.55f, true, false, false, 7520);
     TC_ASSERT(!gap_hover.has_target && gap_hover.buttons_or_mask == 0);
     auto pw_click = rex_monitor::StepMenuFocusServo(0.10f, 0.55f, true, true, false, 7630);
@@ -1963,6 +1968,10 @@ static void RunColliderSelfCheck() {
     rex_monitor::StepMenuFocusServo(0.50f, 0.50f, true, false, false, 8180);
     rex_monitor::GetScreenWatcherState(st, cands);
     TC_ASSERT(st.screen_id == SCREEN_LEVEL_SELECT && cands.size() == 13);
+    for (int node = 0; node < 10; ++node) {
+      TC_ASSERT(cands[node].row == 0 && cands[node].col == node &&
+                std::strncmp(cands[node].name, "HEX_", 4) == 0);
+    }
     if (tc_log) AppendTcFileLog("C:/Peggle2Recomp/tc_audit.log", "[TC] Section 3 (adventure carousel) passed\n");
 
     // 4. LEVEL_SELECT: strict grey padlock blocks HEX_2; dark teal unlocked HEX_2..4 step on 0.1s hover despite HEX_1 waterfall
@@ -2461,13 +2470,36 @@ static void RunColliderSelfCheck() {
       TC_ASSERT(st.hl_col == 2 + side);
     }
     rex_monitor::ClearTestState();
+    // Completed boards have a dark objective seal instead of a green A.
+    clear_frame(150, 195, 255);
+    add_bottom_bar();
+    fill_rect(0.45f, 0.025f, 0.74f, 0.115f, 245, 180, 40);
+    fill_rect(0.46f, 0.12f, 0.72f, 0.14f, 55, 50, 65);
+    fill_rect(0.45f, 0.43f, 0.74f, 0.74f, 101, 139, 144);
+    rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 48);
+    rex_monitor::SetScreenForTest(SCREEN_MAIN_MENU);
+    rex_monitor::GetScreenWatcherState(st, cands);
+    TC_ASSERT(st.screen_id == SCREEN_LEVEL_SELECT && cands.size() == 13);
+    rex_monitor::ClearTestState();
+    // Tally art can mimic both Adventure's sign and footer for many frames.
+    clear_frame(110, 160, 130);
+    rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 49);
+    rex_monitor::SetScreenForTest(SCREEN_GAMEPLAY);
+    add_bottom_bar();
+    fill_rect(0.02f, 0.02f, 0.18f, 0.10f, 175, 100, 45);
+    for (int seq = 50; seq <= 54; ++seq) {
+      rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, seq);
+      rex_monitor::GetScreenWatcherState(st, cands);
+      TC_ASSERT(st.screen_id == SCREEN_GAMEPLAY && cands.empty());
+    }
     clear_frame(60, 90, 110);
     fill_rect(0.35f, 0.87f, 0.52f, 0.95f, 40, 140, 220);
     fill_rect(0.635f, 0.87f, 0.805f, 0.95f, 40, 140, 220);
     fill_rect(0.36f, 0.88f, 0.39f, 0.93f, 200, 40, 40);
     fill_rect(0.76f, 0.88f, 0.79f, 0.93f, 40, 195, 70);
     rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 55);
-    rex_monitor::SetScreenForTest(SCREEN_GAMEPLAY);
+    rex_monitor::GetScreenWatcherState(st, cands);
+    rex_monitor::InjectSyntheticFrameForTest(frame.data(), W, H, 56);
     rex_monitor::GetScreenWatcherState(st, cands);
     TC_ASSERT(st.screen_id == SCREEN_RESULTS && cands.size() == 2);
     rex_monitor::ClearTestState();
@@ -4830,6 +4862,17 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       }
 #if !REX_PLATFORM_IOS
       const auto nt_hud = rex::ui::Presenter::GetNativeRendererTelemetry();
+    auto show_stages = [&] {
+      rex::ui::ProfilingHudMetrics pm{};
+      const bool valid = rex::ui::Presenter::GetActiveProfilingHudMetrics(pm);
+      const float guest = g_guest_median_ms.load();
+      ImGui::Text("ms Guest %.2f | Rec %.2f | Tex %.2f | Present %.2f | XenosBypass=%s",
+                  guest, nt_hud.native_gpu_ms, peggle2::native_renderer::TextureCpuMs(),
+                  valid ? pm.avg_present_ms : -1.f,
+                  rex::ui::Presenter::IsBypassXenosPm4() ? "ON" : "OFF");
+      if (vsync_idx == kVSyncOn && (guest > 25 || (valid && pm.avg_present_ms > 25)))
+        ImGui::TextUnformatted("Over 25 ms: try Host Pacer to avoid half-rate VSync.");
+    };
       if (nt_hud.active && nt_hud.bypass_effective && nt_hud.output_width > 0 && nt_hud.output_height > 0) {
         ren_w = nt_hud.output_width;
         ren_h = nt_hud.output_height;
@@ -4997,6 +5040,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
                     g_rate_gpuswap_hz.load(std::memory_order_relaxed),
                     g_rate_present_hz.load(std::memory_order_relaxed),
                     GetAppBuildSha());
+        show_stages();
         if (nt_hud.active && nt_hud.bypass_effective) {
           ImGui::Text("Gpu:   Native(%s) Draws=%u %.2fms | Xenos Early=%llu Lost=%d",
                       nt_hud.driver_name[0] ? nt_hud.driver_name : "sdl_gpu",
@@ -5107,6 +5151,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
                     g_rate_gpuswap_hz.load(std::memory_order_relaxed),
                     g_rate_present_hz.load(std::memory_order_relaxed),
                     GetAppBuildSha());
+        show_stages();
         if (nt_hud.active && nt_hud.bypass_effective) {
           ImGui::Text("Gpu:   Native(%s) Draws=%u %.2fms | Xenos Early=%llu Lost=%d",
                       nt_hud.driver_name[0] ? nt_hud.driver_name : "sdl_gpu",
@@ -5619,9 +5664,11 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         });
       }
     draw_option(kMenuItemCount - 1, "Power Mode:",
-                g_power_mode.load() ? "Eco (Cooler)" : "Balanced", [](int) {
+                g_power_mode.load() ? "Eco (40Hz + Low Power)" : "Balanced", [](int) {
       g_power_mode.store(1 - g_power_mode.load());
     });
+    if (g_power_mode.load())
+      ImGui::TextDisabled("Eco caps presentation at 40 Hz, skips duplicate work and reduces CPU spin.");
 
       // Installer / Import Action: launch fPKG GUI on desktop or Document Picker on iOS
       {
@@ -6492,6 +6539,7 @@ static std::thread g_cadence_reporter([] {
       g_telemetry_host_max_ms.store(hft.max, std::memory_order_relaxed);
     }
     if (gft.count > 0) {
+    g_guest_median_ms.store(gft.p50);
       g_telemetry_guest_p99_ms.store(gft.p99, std::memory_order_relaxed);
       g_telemetry_guest_max_ms.store(gft.max, std::memory_order_relaxed);
     }
@@ -6532,11 +6580,11 @@ static std::thread g_cadence_reporter([] {
     s_cadence_first = false;
 
     printf("[Framerate Mode: %s | Ren=%s | API=%s | Filter=%s | RT=%s] CADENCE 1s: Rates: Hook=%u VdSwap=%u GpuSwap=%u VBlank=%u Present=%u Build=%s | "
-           "Gpu(Draws=%u Res=%u Early=%llu Tmo=%llu Lost=%d) | "
+             "Gpu(Draws=%u XenosDraws=%u Res=%u Early=%llu Tmo=%llu Lost=%d) | "
            "Rendered=%u Sim=%u (%.2fx speed) | "
            "HostFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u >33ms=%u) | "
            "GuestFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u) | "
-           "PacerWakes=%u Perf(cpu=%.2f pres=%.2f nat=%.2f)\n",
+             "PacerWakes=%u Perf(cpu=%.2f pres=%.2f nat=%.2f) XenosBypass=%s\n",
            kFpsPresets[fps_idx].name,
            native_bypass_cad ? "Native" : "Xenos",
 #if !REX_PLATFORM_IOS
@@ -6547,7 +6595,7 @@ static std::thread g_cadence_reporter([] {
            GetTexFilterName(g_opt_tex.load(std::memory_order_relaxed)),
            rex::GetRuntimeBuildTag(),
            hook_hz, vdswap_hz, gpuswap_hz, vblank_hz, host, GetAppBuildSha(),
-           draws,
+             draws, cp.gpu_draws_per_sec,
            cp.gpu_resolves_per_sec,
            static_cast<unsigned long long>(cp.issue_swap_early_returns),
            static_cast<unsigned long long>(cp.fence_timeout_count),
@@ -6557,7 +6605,7 @@ static std::thread g_cadence_reporter([] {
            gft.p50, gft.p95, gft.p99, gft.max, gft.over20,
              wakes,
            has_pm ? pm.avg_cpu_ms : -1.0f, has_pm ? pm.avg_present_ms : -1.0f,
-           native_bypass_cad ? nt_cad.native_frame_ms : -1.0f);
+             native_bypass_cad ? nt_cad.native_frame_ms : -1.0f, native_bypass_cad ? "ON" : "OFF");
     fflush(stdout);
   }
 });
