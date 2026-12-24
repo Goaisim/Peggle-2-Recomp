@@ -88,7 +88,7 @@ class NativeRenderer {
  public:
   static constexpr uint32_t kVertexBufferCapacity = 16u * 1024u * 1024u;
   static constexpr uint32_t kIndexBufferCapacity = 4u * 1024u * 1024u;
-  static constexpr uint32_t kTextureUploadCapacity = 64u * 1024u * 1024u;
+  static constexpr uint32_t kTextureUploadCapacity = 4u * 1024u * 1024u;
   static constexpr uint32_t kAsyncReadbackSlots = 3u;
 
   bool Initialize(bool debug_mode = false);
@@ -105,6 +105,7 @@ class NativeRenderer {
   uint32_t target_width() const noexcept { return target_width_; }
   uint32_t target_height() const noexcept { return target_height_; }
   uint32_t frame_counter() const noexcept { return frame_counter_; }
+  bool PresentMainPass() const noexcept { return present_main_; }
 
   bool BeginFrame(float clear_r, float clear_g, float clear_b, float clear_a);
   void SetClearColor(float clear_r, float clear_g, float clear_b, float clear_a) noexcept {
@@ -245,6 +246,7 @@ class NativeRenderer {
     uint32_t hd_guest_w = 0;
     uint32_t hd_guest_h = 0;
     bool hd_upgraded = false;
+    bool compressed = false;
     float avg_luma = 0.0f;
     float avg_chroma = 0.0f;
     bool is_monochrome = false;
@@ -293,6 +295,8 @@ class NativeRenderer {
   MetalState* device_ = nullptr;
   Texture* white_texture_ = nullptr;
   Texture* fallback_checker_tex_ = nullptr;
+  bool SupportsBC() const;
+  Texture* UploadBC(const uint8_t* blocks, uint32_t width, uint32_t height, bool bc1);
   Texture* UploadTexture(uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels);
   Texture* UploadVideo(uint32_t width, uint32_t height, bool alpha);
   bool PrepareTargets(uint32_t width, uint32_t height);
@@ -355,6 +359,8 @@ class NativeRenderer {
   Scissor current_scissor_{0, 0, 1280, 720};
 
   bool frame_open_ = false;
+  bool present_main_ = true;
+  uint32_t present_phase_ = 59;  // Show the first frame, then distribute drops.
   float clear_color_[4]{0.0f, 0.0f, 0.0f, 1.0f};
   uint32_t frame_counter_ = 0;
   uint32_t frame_pass1_draws_ = 0;
@@ -403,6 +409,7 @@ class NativeRenderer {
 #if !REX_PLATFORM_IOS
   std::array<AsyncFrameSlot, kAsyncReadbackSlots> async_slots_{};
   uint32_t next_slot_ = 0;
+  uint64_t drain_ns_ = 0;
   mutable std::mutex latest_frame_mutex_;
   std::vector<uint8_t> latest_rgba8_;
   std::vector<uint8_t> sw_rgbl_;

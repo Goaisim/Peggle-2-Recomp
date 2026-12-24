@@ -11,8 +11,6 @@
 #include <chrono>
 #include <memory>
 
-extern "C" uint32_t GetActiveTargetFps();
-
 namespace peggle2::native_renderer::detail {
 
 // Same byte layout and UNORM color math as pass1_ui.hlsl. The presenter applies
@@ -73,7 +71,6 @@ struct MetalState {
   Frame frames[3];
   Frame* current = nullptr;
   Texture white;
-  uint32_t phase = 0;
   bool failed = false;
 
   id<MTLTexture> Make(uint32_t w, uint32_t h, MTLPixelFormat format, MTLStorageMode storage) {
@@ -220,6 +217,25 @@ bool NativeRenderer::PrepareAux(ResolvedSurfaceTarget& rt, uint32_t w, uint32_t 
   }
 }
 
+bool NativeRenderer::SupportsBC() const {
+  if (@available(iOS 16.4, *)) return device_->queue.device.supportsBCTextureCompression;
+  return false;
+}
+
+Texture* NativeRenderer::UploadBC(const uint8_t* blocks, uint32_t w, uint32_t h, bool bc1) {
+  if (@available(iOS 16.4, *)) {
+    @autoreleasepool {
+      auto format = bc1 ? MTLPixelFormatBC1_RGBA : MTLPixelFormatBC3_RGBA;
+      id<MTLTexture> image = device_->Make(w, h, format, MTLStorageModeShared);
+      if (!image) return nullptr;
+      [image replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0
+                 withBytes:blocks bytesPerRow:(w / 4) * (bc1 ? 8 : 16)];
+      return new Texture{image};
+    }
+  }
+  return nullptr;
+}
+
 Texture* NativeRenderer::UploadTexture(uint32_t w, uint32_t h, const std::vector<uint8_t>& pixels) {
   @autoreleasepool {
     if (pixels.size() < size_t(w) * h * 4) return nullptr;
@@ -256,9 +272,7 @@ void NativeRenderer::EndFrameAndPresent() {
     frame_open_ = false;
     auto& state = *device_;
     auto& f = *state.current;
-    state.phase += GetActiveTargetFps();
-    const bool present = state.phase >= 60;
-    if (present) state.phase -= 60;
+    const bool present = present_main_;
     // Auxiliary resolves may feed a later frame even when this present is skipped.
     if (!state.failed && (present || resolved_job_count_)) {
       id<MTLCommandBuffer> cmd = [state.queue commandBuffer];
@@ -279,7 +293,8 @@ void NativeRenderer::EndFrameAndPresent() {
         if (!enc) return false;
         [enc setDepthStencilState:state.depth];
         const int w = int(color.image.width), h = int(color.image.height);
-        id<MTLRenderPipelineState> bound = nil;
+      id<MTLRenderPipelineState> bound = nil;
+      const QueuedDraw* previous = nullptr;
         for (const auto& d : draws) {
           const auto& sc = d.scissor;
           int sw = std::min(w - sc.x, sc.w), sh = std::min(h - sc.y, sc.h);
@@ -302,8 +317,12 @@ void NativeRenderer::EndFrameAndPresent() {
                                              NSUInteger(sw), NSUInteger(sh)}];
           [enc setVertexBuffer:f.vertices offset:d.vb_offset atIndex:0];
           [enc setVertexBytes:staging_consts_.data()+d.vs_const_offset length:sizeof(Pass1VSConst) atIndex:1];
+        if (!previous || previous->albedo_tex != d.albedo_tex)
           [enc setFragmentTexture:tex.image atIndex:0];
+        if (!previous || previous->clamp_uv != d.clamp_uv ||
+            previous->force_point_sampler != d.force_point_sampler)
           [enc setFragmentSamplerState:state.samplers[2*d.clamp_uv + d.force_point_sampler] atIndex:0];
+        previous = &d;
           if (movie) {
             [enc setFragmentTexture:tex.cr atIndex:1];
             [enc setFragmentTexture:tex.cb atIndex:2];

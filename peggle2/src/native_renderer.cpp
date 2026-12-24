@@ -377,7 +377,7 @@ void DecodeTightBc3Rgba8(const uint8_t* src, uint32_t width, uint32_t height,
 bool DecodeGuestTextureRgba8(const uint8_t* guest_src, size_t avail_bytes, uint32_t width,
                               uint32_t height, uint32_t raw_fmt, bool tiled, uint32_t pitch_px,
                               uint32_t endian, uint32_t swizzle_raw,
-                              std::vector<uint8_t>& out_rgba8) {
+                              std::vector<uint8_t>& out_rgba8, bool keep_blocks = false) {
   const uint32_t fmt = CanonicalTextureFormat(raw_fmt);
   if (!guest_src || avail_bytes < 4u || fmt == 0xFFFFFFFFu || width == 0 || height == 0 ||
       width > 4096 || height > 4096) {
@@ -387,7 +387,12 @@ bool DecodeGuestTextureRgba8(const uint8_t* guest_src, size_t avail_bytes, uint3
   const bool identity_swz = (swz == ((3u << 9) | (2u << 6) | (1u << 3) | 0u));
   const bool alpha_mask = raw_fmt == 8 || raw_fmt == 59 ||
       (fmt == 2 && (swz >> 9) == 0 && ((swz & 511) == 0444 || (swz & 511) == 0555));
-  out_rgba8.assign(size_t(width) * size_t(height) * 4u, 255u);
+  if (keep_blocks) {
+    if ((fmt != 18 && fmt != 20) || !identity_swz || width % 4 || height % 4) return false;
+    out_rgba8.resize(size_t(width) * height / (fmt == 18 ? 2 : 1));
+  } else {
+    out_rgba8.assign(size_t(width) * size_t(height) * 4u, 255u);
+  }
 
   auto write_pixel = [&](uint32_t x, uint32_t y, uint8_t rgba[4]) {
     uint8_t* dst = out_rgba8.data() + (size_t(y) * width + x) * 4u;
@@ -565,6 +570,10 @@ bool DecodeGuestTextureRgba8(const uint8_t* guest_src, size_t avail_bytes, uint3
                   : ((size_t(by) * pitch_blocks_lin + bx) * block_stride);
         if (byte_off + block_stride > avail_bytes) return false;
         SwapBlock8in16(guest_src + byte_off, raw, block_stride, endian);
+        if (keep_blocks) {
+          std::memcpy(out_rgba8.data() + (size_t(by) * bw + bx) * block_stride, raw, block_stride);
+          continue;
+        }
 
         if (is_dxn) {
           uint8_t bc_r[16]{}, bc_g[16]{};
@@ -905,8 +914,8 @@ NativeRenderer& GetGlobalRenderer() noexcept {
 
 #if !REX_PLATFORM_IOS
 bool NativeRenderer::Initialize(bool debug_mode) {
-  if (device_ != nullptr) return true;
   if (init_failed_) return false;
+  if (device_ != nullptr) return true;
 
   if (!SDL_WasInit(SDL_INIT_VIDEO)) {
     SDL_SetHint("SDL_WINDOWS_ENABLE_MESSAGELOOP", "0");
@@ -1018,8 +1027,6 @@ bool NativeRenderer::CreateOffscreenTargetsAndFallback() {
   ftbi.size = kVertexBufferCapacity + kIndexBufferCapacity;
   frame_upload_tb_ = SDL_CreateGPUTransferBuffer(device_, &ftbi);
   if (!vertex_buffer_ || !index_buffer_ || !frame_upload_tb_) return false;
-
-  if (!EnsureTextureUploadBuffer(kTextureUploadCapacity)) return false;
 
   auto make_sampler = [&](SDL_GPUFilter f, SDL_GPUSamplerAddressMode addr) -> SDL_GPUSampler* {
     SDL_GPUSamplerCreateInfo sci{};
@@ -1410,6 +1417,24 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
     rex::ui::Presenter::SetScreenWatcherPaused(false);
     return false;
   }
+  // Every submission, including an auxiliary-only pass, owns one ring slot.
+  // A slow GPU must never grow SDL's buffer and descriptor pools without bound.
+  const auto drain_start = NowNs();
+  for (uint32_t i = 0; i < kAsyncReadbackSlots; ++i) {
+    auto& slot = async_slots_[(next_slot_ + i) % kAsyncReadbackSlots];
+    DrainCompletedSlot(slot, false);
+    if (slot.fence) break;
+  }
+  if (async_slots_[next_slot_].fence) return false;
+  drain_ns_ = NowNs() - drain_start;
+  // Retire old levels without scanning the atlas cache on every draw.
+  if (frame_counter_ % 120 == 0) {
+    std::erase_if(tex_cache_, [&](const auto& pair) {
+      if (frame_counter_ - pair.second.last_used_frame < 300) return false;
+      if (pair.second.texture) SDL_ReleaseGPUTexture(device_, pair.second.texture);
+      return true;
+    });
+  }
   // Claim the frame before the guest submits its first PM4 draw.
   rex::ui::Presenter::SetBypassXenosPm4(true);
 #endif
@@ -1421,6 +1446,10 @@ bool NativeRenderer::BeginFrame(float clear_r, float clear_g, float clear_b, flo
     last_hd_generation_ = hd_gen;
   }
 
+  const uint32_t hz = GetActiveTargetFps();
+  present_phase_ += hz && hz < 60 ? hz : 60;
+  present_main_ = present_phase_ >= 60;
+  if (present_main_) present_phase_ -= 60;
   frame_open_ = true;
   clear_color_[0] = clear_r;
   clear_color_[1] = clear_g;
@@ -1515,7 +1544,7 @@ bool NativeRenderer::EnqueueAuxDraw(std::vector<QueuedDraw>& dst_list, const UIV
     return false;
   }
   const uint32_t vertex_bytes = vertex_count * sizeof(UIVertex);
-  const uint32_t vb_align = static_cast<uint32_t>((staging_vb_.size() + 15u) & ~15u);
+  const uint32_t vb_align = static_cast<uint32_t>(staging_vb_.size());
   const uint32_t index_bytes = index_count * (indices_32bit ? 4u : 2u);
   const uint32_t ib_align = static_cast<uint32_t>((staging_ib_.size() + 3u) & ~3u);
   if (vb_align + vertex_bytes > kVertexBufferCapacity ||
@@ -1793,17 +1822,8 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
   uint32_t phys_offset = 0u;
   const uint8_t* guest_pixels = GuestGpuPhysicalLocal(base, base_addr, &phys_offset);
   const size_t avail_bytes = (phys_offset < 0x20000000u) ? (0x20000000u - phys_offset) : 0u;
-#if REX_PLATFORM_IOS
   // Include large tiled atlases when checking for guest address reuse.
   const size_t hash_bytes = EstimateLinearTextureBytes(width, height, data_fmt, pitch_px, avail_bytes);
-#else
-  const size_t hash_bytes = !tiled
-      ? EstimateLinearTextureBytes(width, height, data_fmt, pitch_px, avail_bytes)
-      : ((data_fmt == 20u || data_fmt == 18u) && width <= 512u && height <= 512u
-             ? std::min(avail_bytes,
-                        data_fmt == 18u ? (size_t(width) * height) / 2u : size_t(width) * height)
-             : 0u);
-#endif
 
   const uint32_t f0_flags = ((f[0] >> 2) & 0xFFu) | (((f[3] >> 13) & 0x3Fu) << 8);
   const GuestTextureKey key{base_addr, width, height, data_fmt, tiled, pitch_px, swizzle, endian,
@@ -1837,9 +1857,56 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
 #endif
   };
 
+  auto upload_bc = [&](const uint8_t* data, uint32_t w, uint32_t h, bool bc1,
+                       float& luma, float& chroma, bool& mono) -> Texture* {
+    const unsigned stride = bc1 ? 8 : 16;
+#if REX_PLATFORM_IOS
+    Texture* tex = UploadBC(data, w, h, bc1);
+    if (!tex) return nullptr;
+#else
+    const auto format = bc1 ? SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM : SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
+    if (!SDL_GPUTextureSupportsFormat(device_, format, SDL_GPU_TEXTURETYPE_2D,
+                                      SDL_GPU_TEXTUREUSAGE_SAMPLER)) return nullptr;
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = format;
+    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.width = w;
+    info.height = h;
+    info.layer_count_or_depth = info.num_levels = 1;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    Texture* tex = SDL_CreateGPUTexture(device_, &info);
+    if (!tex) return nullptr;
+    const size_t bytes = size_t(w / 4) * (h / 4) * stride;
+    const auto offset = static_cast<uint32_t>((tex_upload_staging_.size() + 15u) & ~15u);
+    tex_upload_staging_.resize(offset + bytes);
+    std::memcpy(tex_upload_staging_.data() + offset, data, bytes);
+    pending_tex_uploads_.push_back({tex, w, h, offset, false});
+#endif
+    // Preserve the shader's monochrome test with the same sparse sample grid.
+    std::vector<uint8_t> samples, block;
+    const uint32_t sx = std::max(1u, w / 16), sy = std::max(1u, h / 16);
+    for (uint32_t y = 0; y < h; y += sy) {
+      for (uint32_t x = 0; x < w; x += sx) {
+        const size_t index = size_t(y / 4) * (w / 4) + x / 4;
+        DecodeGuestTextureRgba8(data + index * stride, stride, 4, 4, bc1 ? 18 : 20,
+                                false, 4, 0, 0x688u << 1, block);
+        const auto p = block.begin() + ((y % 4) * 4 + x % 4) * 4;
+        samples.insert(samples.end(), p, p + 4);
+      }
+    }
+    ComputeStatsOnRgba8(samples, (w + sx - 1) / sx, (h + sy - 1) / sy, luma, chroma, mono);
+    return tex;
+  };
+
   auto upload_hd = [&](const peggle2::hd::DecodedTexture& atlas, float& luma, float& chroma,
                        bool& mono) -> Texture* {
 #if REX_PLATFORM_IOS
+    if (SupportsBC() && atlas.hd_width % 4 == 0 && atlas.hd_height % 4 == 0 &&
+        atlas.data.size() >= size_t(atlas.hd_width) * atlas.hd_height) {
+      if (Texture* tex = upload_bc(atlas.data.data(), atlas.hd_width, atlas.hd_height,
+                                   false, luma, chroma, mono)) return tex;
+    }
     if (!atlas.rgba.empty()) {
       ComputeStatsOnRgba8(atlas.rgba, atlas.hd_width, atlas.hd_height, luma, chroma, mono);
       return UploadTexture(atlas.hd_width, atlas.hd_height, atlas.rgba);
@@ -1849,38 +1916,8 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
     const uint32_t w = atlas.hd_width, h = atlas.hd_height;
     const size_t bytes = size_t((w + 3) / 4) * ((h + 3) / 4) * 16;
     if (atlas.data.size() < bytes) return nullptr;
-    constexpr auto format = SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
-    if (w % 4 == 0 && h % 4 == 0 && SDL_GPUTextureSupportsFormat(
-            device_, format, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
-      SDL_GPUTextureCreateInfo info{};
-      info.type = SDL_GPU_TEXTURETYPE_2D;
-      info.format = format;
-      info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-      info.width = w;
-      info.height = h;
-      info.layer_count_or_depth = info.num_levels = 1;
-      info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-      if (Texture* tex = SDL_CreateGPUTexture(device_, &info)) {
-        // Preserve the shader's monochrome test with the same sparse sample grid.
-        std::vector<uint8_t> block;
-        tex_decode_scratch_.clear();
-        const uint32_t sx = std::max(1u, w / 16), sy = std::max(1u, h / 16);
-        for (uint32_t y = 0; y < h; y += sy) {
-          for (uint32_t x = 0; x < w; x += sx) {
-            const size_t index = size_t(y / 4) * (w / 4) + x / 4;
-            DecodeTightBc3Rgba8(atlas.data.data() + index * 16, 4, 4, block);
-            const auto p = block.begin() + ((y % 4) * 4 + x % 4) * 4;
-            tex_decode_scratch_.insert(tex_decode_scratch_.end(), p, p + 4);
-          }
-        }
-        ComputeStatsOnRgba8(tex_decode_scratch_, (w + sx - 1) / sx, (h + sy - 1) / sy,
-                            luma, chroma, mono);
-        const auto offset = static_cast<uint32_t>((tex_upload_staging_.size() + 15u) & ~15u);
-        tex_upload_staging_.resize(offset + bytes);
-        std::memcpy(tex_upload_staging_.data() + offset, atlas.data.data(), bytes);
-        pending_tex_uploads_.push_back({tex, w, h, offset, false});
-        return tex;
-      }
+    if (w % 4 == 0 && h % 4 == 0) {
+      if (Texture* tex = upload_bc(atlas.data.data(), w, h, false, luma, chroma, mono)) return tex;
     }
     DecodeTightBc3Rgba8(atlas.data.data(), atlas.hd_width, atlas.hd_height, tex_decode_scratch_);
     return upload_rgba_to_gpu(atlas.hd_width, atlas.hd_height, true, luma, chroma, mono);
@@ -1904,7 +1941,7 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
     if (h != it->second.content_hash) {
 #if !REX_PLATFORM_IOS
       const bool can_update_in_place =
-          !tiled && !it->second.hd_upgraded && it->second.hd_pending_key == 0u &&
+        !tiled && !it->second.compressed && !it->second.hd_upgraded && it->second.hd_pending_key == 0u &&
           !it->second.failed && it->second.texture &&
           (!hd_pack.IsAvailable() || !hd_pack.IsEnabled() || data_fmt != 20u);
       if (can_update_in_place &&
@@ -1932,7 +1969,7 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
   }
 
   if (it != tex_cache_.end()) {
-    const bool poll_hd = !REX_PLATFORM_IOS || it->second.last_used_frame != frame_counter_;
+    const bool poll_hd = it->second.last_used_frame != frame_counter_;
     it->second.last_used_frame = frame_counter_;
     if (it->second.failed) {
       if (out_info) *out_info = local_info;
@@ -2027,10 +2064,22 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
     }
   }
 
-  const bool decoded =
-      guest_pixels && avail_bytes > 0u &&
-      DecodeGuestTextureRgba8(guest_pixels, avail_bytes, width, height, data_fmt, tiled != 0u,
-                              pitch_px, endian, f[3], tex_decode_scratch_);
+  const bool is_pow2 = (width >= 64u) && (height >= 64u) && ((width & (width - 1u)) == 0u) &&
+                       ((height & (height - 1u)) == 0u);
+  const bool gen_mips = (tiled != 0u) && is_pow2;
+  // Keep RGBA for channel remaps and desktop textures requiring generated mips.
+  const bool bc1 = data_fmt == 18;
+  bool compressed = (bc1 || data_fmt == 20) && swizzle == 0x688 && !(width % 4 || height % 4);
+#if REX_PLATFORM_IOS
+  compressed = compressed && SupportsBC();
+#else
+  compressed = compressed && !gen_mips;
+#endif
+  auto decode = [&](bool blocks) {
+    return DecodeGuestTextureRgba8(guest_pixels, avail_bytes, width, height, data_fmt, tiled != 0u,
+                                   pitch_px, endian, f[3], tex_decode_scratch_, blocks);
+  };
+  const bool decoded = decode(compressed);
   if (!decoded) {
     CachedGuestTexture fail_entry{};
     fail_entry.last_used_frame = frame_counter_;
@@ -2040,12 +2089,17 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
     return fallback;
   }
 
-  const bool is_pow2 = (width >= 64u) && (height >= 64u) && ((width & (width - 1u)) == 0u) &&
-                       ((height & (height - 1u)) == 0u);
-  const bool gen_mips = (tiled != 0u) && is_pow2;
   float sl = 0, sc = 0;
   bool sm = false;
-  Texture* tex = upload_rgba_to_gpu(width, height, gen_mips, sl, sc, sm);
+  Texture* tex = nullptr;
+  if (compressed) {
+    tex = upload_bc(tex_decode_scratch_.data(), width, height, bc1, sl, sc, sm);
+    if (!tex) {
+      compressed = false;
+      if (!decode(false)) return fallback;
+    }
+  }
+  if (!tex) tex = upload_rgba_to_gpu(width, height, gen_mips, sl, sc, sm);
   if (!tex) {
     CachedGuestTexture fail_entry{};
     fail_entry.last_used_frame = frame_counter_;
@@ -2064,6 +2118,7 @@ Texture* NativeRenderer::ResolveOrUploadFetchConstant(const uint8_t* base,
   entry.avg_luma = sl;
   entry.avg_chroma = sc;
   entry.is_monochrome = sm;
+  entry.compressed = compressed;
   entry.hd_pending_key = hd_pending_key;
   entry.hd_guest_w = width;
   entry.hd_guest_h = height;
@@ -2327,6 +2382,7 @@ void NativeRenderer::RenderDrawListToPass(SDL_GPUCommandBuffer* cmd, SDL_GPURend
   SDL_GPUGraphicsPipeline* bound_pipe = nullptr;
   Texture* bound_tex = nullptr;
   SDL_GPUSampler* bound_smp = nullptr;
+  const QueuedDraw* previous = nullptr;
   SDL_GPUViewport bound_vp{};
   SDL_Rect bound_scissor{};
   bool has_vp = false;
@@ -2386,20 +2442,27 @@ void NativeRenderer::RenderDrawListToPass(SDL_GPUCommandBuffer* cmd, SDL_GPURend
       has_vp = true;
     }
 
-    SDL_GPUBufferBinding vbb{vertex_buffer_, d.vb_offset};
-    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
-    SDL_PushGPUVertexUniformData(cmd, 0, staging_consts_.data() + d.vs_const_offset,
-                                 d.vs_const_size);
-    SDL_PushGPUFragmentUniformData(cmd, 0, staging_consts_.data() + d.ps_const_offset,
-                                   d.ps_const_size);
+    if (!previous) {
+      SDL_GPUBufferBinding vbb{vertex_buffer_, 0};
+      SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+    }
+    const auto* constants = staging_consts_.data();
+    if (!previous || std::memcmp(constants + previous->vs_const_offset,
+                                 constants + d.vs_const_offset, d.vs_const_size) != 0)
+      SDL_PushGPUVertexUniformData(cmd, 0, constants + d.vs_const_offset, d.vs_const_size);
+    if (!previous || std::memcmp(constants + previous->ps_const_offset,
+                                 constants + d.ps_const_offset, d.ps_const_size) != 0)
+      SDL_PushGPUFragmentUniformData(cmd, 0, constants + d.ps_const_offset, d.ps_const_size);
+    previous = &d;
+    const uint32_t first = d.vb_offset / sizeof(UIVertex);
     if (d.indexed) {
       SDL_GPUBufferBinding ibb{index_buffer_, d.ib_offset};
       SDL_BindGPUIndexBuffer(
           rp, &ibb,
           d.indices_32bit ? SDL_GPU_INDEXELEMENTSIZE_32BIT : SDL_GPU_INDEXELEMENTSIZE_16BIT);
-      SDL_DrawGPUIndexedPrimitives(rp, d.index_count, 1, 0, 0, 0);
+      SDL_DrawGPUIndexedPrimitives(rp, d.index_count, 1, 0, static_cast<int32_t>(first), 0);
     } else {
-      SDL_DrawGPUPrimitives(rp, d.vertex_count, 1, 0, 0);
+      SDL_DrawGPUPrimitives(rp, d.vertex_count, 1, first, 0);
     }
   }
 }
@@ -2416,23 +2479,35 @@ void NativeRenderer::EndFrameAndPresent() {
     return;
   }
 
-  const uint64_t submit_begin_ns = NowNs();
-  // Publish in submission order even when several downloads finish together.
-  for (uint32_t i = 0; i < kAsyncReadbackSlots; ++i) {
-    auto& slot = async_slots_[(next_slot_ + i) % kAsyncReadbackSlots];
-    DrainCompletedSlot(slot, false);
-    if (slot.fence) break;
+  const uint64_t submit_begin_ns = NowNs() - drain_ns_;
+  static const bool profile = SDL_getenv("PEGGLE_NATIVE_PROFILE") != nullptr;
+  // Main frame, UI draws, UI passes, uploads, hook CPU ms (includes texture),
+  // texture CPU ms and SDL recording/submission CPU ms (includes readback).
+  const auto log_frame = [&](bool presented) {
+    if (!profile) return;
+    size_t draws = presented ? queued_draws_.size() : 0;
+    for (size_t i = 0; i < resolved_job_count_; ++i) draws += resolved_surface_jobs_[i].draws.size();
+    std::printf("[NativeProfile] %u %zu %zu %zu %.4f %.4f %.4f\n", unsigned(presented),
+                draws, resolved_job_count_ + presented, pending_tex_uploads_.size(),
+                frame_cpu_ns_ * 1e-6, texture_ns * 1e-6, (NowNs() - submit_begin_ns) * 1e-6);
+  };
+  if (!present_main_ && !resolved_job_count_ && pending_tex_uploads_.empty()) {
+    log_frame(false);
+    FlushPendingTextureReleases();
+    return;
   }
-
-  AsyncFrameSlot* idle_slot = nullptr;
-  for (uint32_t i = 0; i < kAsyncReadbackSlots; ++i) {
-    auto& candidate = async_slots_[(next_slot_ + i) % kAsyncReadbackSlots];
-    if (!candidate.fence && !candidate.has_download) {
-      idle_slot = &candidate;
-      next_slot_ = (next_slot_ + i + 1u) % kAsyncReadbackSlots;
-      break;
-    }
-  }
+  auto* idle_slot = &async_slots_[next_slot_];
+  auto fail_frame = [&](const char* reason) {
+    init_failed_ = true;
+    last_error_ = std::string(reason) + ": " + SDL_GetError();
+    REXLOG_ERROR("[NativeRenderer] {}", last_error_);
+    queued_draws_.clear();
+    FlushPendingTextureReleases();
+    PublishTelemetry(true, true, false, reason);
+    rex::ui::Presenter::SetBypassXenosPm4(false);
+    rex::ui::Presenter::SetScreenWatcherPaused(false);
+    SetRendererMode(kRendererXenos);
+  };
 
   const uint32_t vb_bytes = static_cast<uint32_t>(staging_vb_.size());
   const uint32_t ib_bytes = static_cast<uint32_t>(staging_ib_.size());
@@ -2444,6 +2519,8 @@ void NativeRenderer::EndFrameAndPresent() {
                     ib_bytes);
       }
       SDL_UnmapGPUTransferBuffer(device_, frame_upload_tb_);
+    } else {
+      return fail_frame("Geometry staging failed");
     }
   }
 
@@ -2452,25 +2529,16 @@ void NativeRenderer::EndFrameAndPresent() {
     if (void* mapped = SDL_MapGPUTransferBuffer(device_, tex_upload_tb_, true)) {
       std::memcpy(mapped, tex_upload_staging_.data(), tex_upload_staging_.size());
       SDL_UnmapGPUTransferBuffer(device_, tex_upload_tb_);
-    } else if (IsTexDiagEnabled()) {
-      REXLOG_WARN("[NativeDiag][TexMapFail] f={} bytes={}", frame_counter_, tex_upload_staging_.size());
+    } else {
+      return fail_frame("Texture staging failed");
     }
   } else {
-    if (!tex_upload_staging_.empty() && IsTexDiagEnabled()) {
-      REXLOG_WARN("[NativeDiag][TexUploadFail] f={} bytes={}", frame_counter_, tex_upload_staging_.size());
-    }
+    if (!tex_upload_staging_.empty()) return fail_frame("Texture transfer allocation failed");
     pending_tex_uploads_.clear();
   }
 
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
-  if (!cmd) {
-    queued_draws_.clear();
-    FlushPendingTextureReleases();
-    PublishTelemetry(true, true, false, "SDL_AcquireGPUCommandBuffer failed");
-    rex::ui::Presenter::SetBypassXenosPm4(false);
-    rex::ui::Presenter::SetScreenWatcherPaused(false);
-    return;
-  }
+  if (!cmd) return fail_frame("SDL_AcquireGPUCommandBuffer failed");
 
   if (vb_bytes > 0 || ib_bytes > 0 || !pending_tex_uploads_.empty()) {
     if (SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd)) {
@@ -2519,9 +2587,11 @@ void NativeRenderer::EndFrameAndPresent() {
   }
   // Keep texture uploads and offscreen resolves alive across dropped frames.
   // Skip only the disposable main pass, FSR and preview download.
-  if ((!idle_slot || (GetActiveTargetFps() == 40 && frame_counter_ % 3 == 0)) &&
-      rex::ui::Presenter::IsBypassXenosPm4() && frame_pass1_draws_ != 0) {
-    SDL_SubmitGPUCommandBuffer(cmd);
+  if (!present_main_) {
+    idle_slot->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!idle_slot->fence) return fail_frame("Auxiliary submission failed");
+    next_slot_ = (next_slot_ + 1u) % kAsyncReadbackSlots;
+    log_frame(false);
     FlushPendingTextureReleases();
     return;
   }
@@ -2617,7 +2687,8 @@ void NativeRenderer::EndFrameAndPresent() {
     final_h = output_height_;
   }
 
-  if (idle_slot && idle_slot->download_tb &&
+  next_slot_ = (next_slot_ + 1u) % kAsyncReadbackSlots;
+  if (idle_slot->download_tb &&
       idle_slot->download_tb_bytes >= final_w * final_h * 4u) {
     if (SDL_GPUCopyPass* dcp = SDL_BeginGPUCopyPass(cmd)) {
       SDL_GPUTextureRegion src{final_tex, 0, 0, 0, 0, 0, final_w, final_h, 1};
@@ -2631,9 +2702,11 @@ void NativeRenderer::EndFrameAndPresent() {
     idle_slot->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     if (!idle_slot->fence) idle_slot->has_download = false;
   } else {
-    SDL_SubmitGPUCommandBuffer(cmd);
+    idle_slot->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
   }
 
+  if (!idle_slot->fence) return fail_frame("Native submission failed");
+  log_frame(true);
   queued_draws_.clear();
   FlushPendingTextureReleases();
 
@@ -2690,7 +2763,7 @@ bool NativeRenderer::CopyLatestFrameRgba8(uint64_t& in_out_seq, uint32_t& out_w,
   if (latest_seq_ == 0 || latest_seq_ == in_out_seq || latest_rgba8_.empty()) return false;
   out_w = latest_w_;
   out_h = latest_h_;
-  out_rgba8 = latest_rgba8_;
+  out_rgba8.swap(latest_rgba8_);
   in_out_seq = latest_seq_;
   return true;
 }

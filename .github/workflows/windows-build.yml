@@ -15,6 +15,7 @@ on:
       - 'peggle2/peggle2_functions.toml'
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
+      - 'peggle2/sdl-vulkan.patch'
       - 'recomplauncher.json'
       - 'Install_Magical_Masters.bat'
       - 'tools/magical_masters/**'
@@ -31,6 +32,7 @@ on:
       - 'peggle2/peggle2_functions.toml'
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
+      - 'peggle2/sdl-vulkan.patch'
       - 'recomplauncher.json'
       - 'Install_Magical_Masters.bat'
       - 'tools/magical_masters/**'
@@ -107,7 +109,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}\rexglue-sdk-install
-          key: windows-latest-x64-v2-rexglue-f5337cd-${{ hashFiles('peggle2/ios/rexglue-sdk.patch') }}
+          key: windows-latest-x64-v2-rexglue-f5337cd-${{ hashFiles('peggle2/ios/rexglue-sdk.patch', 'peggle2/sdl-vulkan.patch') }}
 
       - name: Clone & patch ReXGlue SDK
         if: steps.sdk-cache.outputs.cache-hit != 'true'
@@ -157,6 +159,8 @@ jobs:
           git -C $sdkDir apply --check $patchFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $sdkDir apply $patchFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C "$sdkDir/thirdparty/sdl3" apply "$env:GITHUB_WORKSPACE/peggle2/sdl-vulkan.patch"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure, build & install ReXGlue SDK

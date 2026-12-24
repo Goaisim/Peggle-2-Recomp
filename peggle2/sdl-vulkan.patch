@@ -1,0 +1,125 @@
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+index cbb7fc72b..6da645cc0 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -979,2 +979,3 @@ typedef struct VulkanCommandBuffer
+     VulkanRenderer *renderer;
++    bool allocationFailed;
+
+@@ -1290,2 +1291,3 @@ static bool VULKAN_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_
+ static bool VULKAN_Submit(SDL_GPUCommandBuffer *commandBuffer);
++static bool VULKAN_Cancel(SDL_GPUCommandBuffer *commandBuffer);
+ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(SDL_GPURenderer *driverData);
+@@ -4229,2 +4231,3 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
+     buffer = SDL_calloc(1, sizeof(VulkanBuffer));
++    if (!buffer) return NULL;
+
+@@ -5125,2 +5128,3 @@ static VkDescriptorSet VULKAN_INTERNAL_FetchDescriptorSet(
+             pool)) {
++            vulkanCommandBuffer->allocationFailed = true;
+             return VK_NULL_HANDLE;
+@@ -5154,2 +5158,3 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
+
++    if (commandBuffer->allocationFailed) return;
+     if (
+@@ -5186,2 +5191,3 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -5266,2 +5272,3 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -5305,2 +5312,3 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -5385,2 +5393,3 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -5456,2 +5465,3 @@ static void VULKAN_DrawIndexedPrimitives(
+     VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -5477,2 +5487,3 @@ static void VULKAN_DrawPrimitives(
+     VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -5499,2 +5510,3 @@ static void VULKAN_DrawPrimitivesIndirect(
+     VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -5536,2 +5548,3 @@ static void VULKAN_DrawIndexedPrimitivesIndirect(
+     VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -6974,2 +6987,3 @@ static VulkanUniformBuffer *VULKAN_INTERNAL_CreateUniformBuffer(
+     VulkanUniformBuffer *uniformBuffer = SDL_calloc(1, sizeof(VulkanUniformBuffer));
++    if (!uniformBuffer) return NULL;
+
+@@ -6982,2 +6996,6 @@ static VulkanUniformBuffer *VULKAN_INTERNAL_CreateUniformBuffer(
+         NULL);
++    if (!uniformBuffer->buffer) {
++        SDL_free(uniformBuffer);
++        return NULL;
++    }
+
+@@ -7740,2 +7758,6 @@ static VulkanUniformBuffer *VULKAN_INTERNAL_AcquireUniformBufferFromPool(
+     SDL_UnlockMutex(renderer->acquireUniformBufferLock);
++    if (!uniformBuffer) {
++        commandBuffer->allocationFailed = true;
++        return NULL;
++    }
+
+@@ -7801,2 +7823,3 @@ static void VULKAN_INTERNAL_PushUniformData(
+
++    if (!uniformBuffer) return;
+     // If there is no more room, acquire a new uniform buffer
+@@ -7804,2 +7827,3 @@ static void VULKAN_INTERNAL_PushUniformData(
+         uniformBuffer = VULKAN_INTERNAL_AcquireUniformBufferFromPool(commandBuffer);
++        if (!uniformBuffer) return;
+
+@@ -8476,2 +8500,3 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
+
++    if (commandBuffer->allocationFailed) return;
+     if (
+@@ -8494,2 +8519,3 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -8574,2 +8600,3 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -8631,2 +8658,3 @@ static void VULKAN_INTERNAL_BindComputeDescriptorSets(
+             descriptorSetLayout);
++        if (commandBuffer->allocationFailed) return;
+
+@@ -8699,2 +8727,3 @@ static void VULKAN_DispatchCompute(
+     VULKAN_INTERNAL_BindComputeDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -8717,2 +8746,3 @@ static void VULKAN_DispatchComputeIndirect(
+     VULKAN_INTERNAL_BindComputeDescriptorSets(renderer, vulkanCommandBuffer);
++    if (vulkanCommandBuffer->allocationFailed) return;
+
+@@ -9661,2 +9691,3 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+     commandBuffer->descriptorSetCache = descriptorSetCache;
++    commandBuffer->allocationFailed = false;
+
+@@ -10787,2 +10818,7 @@ static bool VULKAN_Submit(
+         renderer->claimedWindowCount == 0;
++    // Offscreen submissions have no acquired swapchain image to release.
++    if (vulkanCommandBuffer->allocationFailed && !vulkanCommandBuffer->presentDataCount) {
++        VULKAN_Cancel(commandBuffer);
++        return SDL_SetError("Vulkan uniform or descriptor allocation failed");
++    }
+
+@@ -13548,2 +13584,6 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+             UNIFORM_BUFFER_SIZE);
++        if (!renderer->uniformBufferPool[i]) {
++            renderer->uniformBufferPoolCount = i;
++            break;
++        }
+     }

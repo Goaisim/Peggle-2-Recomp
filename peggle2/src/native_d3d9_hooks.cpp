@@ -838,6 +838,8 @@ class NativeD3D9StateTracker {
       main_rt0_ = active_rt0;
     }
     const bool is_aux_rt = (active_rt0 != 0u && main_rt0_ != 0u && active_rt0 != main_rt0_);
+    // Resolves can survive a dropped present. Only discard known main draws.
+    if (!is_aux_rt && !renderer_.PresentMainPass()) return;
 
     const uint32_t active_vdecl = dev ? ReadBeU32(dev + 12240u) : vdecl_addr_;
     const std::vector<ParsedVertexElem>* elems_ptr = nullptr;

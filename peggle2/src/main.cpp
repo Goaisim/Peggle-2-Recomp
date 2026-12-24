@@ -238,13 +238,13 @@ static constexpr int kFpsCycleOrder[] = {
 };
 #else
 static constexpr int kFpsCycleOrder[] = {
-  kFps40, kFps60, kFps72, kFps120, kFps144, kFpsUncapped,
+    kFps30, kFps40, kFps60, kFps72, kFps120, kFps144, kFpsUncapped,
 };
 #endif
 
 static int StepFpsPresetIndex(int cur, int dir) {
   constexpr int n = int(sizeof(kFpsCycleOrder) / sizeof(kFpsCycleOrder[0]));
-  int pos = 1;  // Default to 60 Hz if currently on legacy kFps30
+  int pos = 2;  // Default to 60 Hz.
   for (int i = 0; i < n; ++i) {
     if (kFpsCycleOrder[i] == cur) {
       pos = i;
@@ -258,8 +258,8 @@ static int TargetFpsIndexFromHz(int32_t hz) {
   switch (hz) {
     case 40: return kFps40;
     case 60: return kFps60;
-#if REX_PLATFORM_IOS
     case 30: return kFps30;
+#if REX_PLATFORM_IOS
     case 72:
     case 120:
     case 144:
@@ -637,7 +637,6 @@ static void SaveUserSettings() {
 }
 
 static void LoadUserSettings(const std::filesystem::path& path) {
-  bool reset_saved_30hz = false;
   {
     std::lock_guard<std::mutex> lock(g_settings_io_mutex);
     g_settings_ini_path = path;
@@ -680,11 +679,6 @@ static void LoadUserSettings(const std::filesystem::path& path) {
             g_ini_had_target_fps = true;
 #if REX_PLATFORM_IOS
             val = TargetFpsIndexFromHz(kFpsPresets[val].hz);
-#else
-            if (val == kFps30) {
-              val = kDefaultTargetFpsIdx;
-              reset_saved_30hz = true;
-            }
 #endif
           }
 #if !REX_PLATFORM_IOS
@@ -699,9 +693,6 @@ static void LoadUserSettings(const std::filesystem::path& path) {
         }
       }
     }
-  }
-  if (reset_saved_30hz) {
-    SaveUserSettings();
   }
 }
 
@@ -2355,9 +2346,10 @@ static void RunColliderSelfCheck() {
     TC_ASSERT(kLimiterMatchTargetHz == 0 && kLimiterUncapped == 1);
     TC_ASSERT(StepFpsPresetIndex(kFps40, 1) == kFps60);
     TC_ASSERT(StepFpsPresetIndex(kFps60, -1) == kFps40);
+  TC_ASSERT(StepFpsPresetIndex(kFps40, -1) == kFps30);
+  TC_ASSERT(TargetFpsIndexFromHz(30) == kFps30);
 #if REX_PLATFORM_IOS
-    TC_ASSERT(StepFpsPresetIndex(kFps60, 1) == kFps30);
-    TC_ASSERT(TargetFpsIndexFromHz(30) == kFps30);
+  TC_ASSERT(StepFpsPresetIndex(kFps60, 1) == kFps30);
     TC_ASSERT(TargetFpsIndexFromHz(144) == kFps60);
 #else
     TC_ASSERT(StepFpsPresetIndex(kFps120, 1) == kFps144);
@@ -3108,7 +3100,7 @@ extern "C" uint32_t GetActiveTargetFps() {
   if (hz == 30 || (g_opt_low_power_scale.load() && rex_ios_power_tag()[0])) return 30;
   return hz == 40 || g_power_mode.load() ? 40 : 60;
 #else
-  if (g_power_mode.load(std::memory_order_relaxed)) return 40;
+  if (g_power_mode.load(std::memory_order_relaxed)) return hz == 30 ? 30 : 40;
   // Select the SDK's guest-frame gate for high refresh displays. Explicit
   // uncapped presentation remains available for profiling.
   if (hz > 60 && g_opt_limiter.load(std::memory_order_relaxed) != kLimiterUncapped) return 60;
@@ -6374,10 +6366,6 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   }
 #if REX_PLATFORM_IOS
   g_target_fps_index.store(TargetFpsIndexFromHz(kFpsPresets[g_target_fps_index.load()].hz));
-#else
-  if (g_target_fps_index.load(std::memory_order_relaxed) == kFps30) {
-    g_target_fps_index.store(kDefaultTargetFpsIdx, std::memory_order_relaxed);
-  }
 #endif
   const uint32_t startup_hz = GetActiveTargetFps();
   const int startup_vsync = g_opt_vsync.load(std::memory_order_relaxed);
@@ -6573,9 +6561,9 @@ static std::thread g_cadence_reporter([] {
                                 cp.device_lost;
     s_last_early_returns = cp.issue_swap_early_returns;
     s_last_fence_timeouts = cp.fence_timeout_count;
-    // 40 Hz mode skips every third swap's present on purpose.
+    const unsigned target = GetActiveTargetFps();
     const uint32_t expected_gpuswap_hz =
-        (GetActiveTargetFps() == 40) ? vdswap_hz * 2 / 3 : vdswap_hz;
+        target && target < 60 ? vdswap_hz * target / 60 : vdswap_hz;
     const auto nt_cad = rex::ui::Presenter::GetNativeRendererTelemetry();
     const bool native_bypass_cad = (nt_cad.active && nt_cad.bypass_effective);
     const auto wakes = g_pacer_wakes.exchange(0, std::memory_order_relaxed);

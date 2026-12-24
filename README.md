@@ -61,6 +61,14 @@ Non-destructively add **Windy**, **Jimmy Lightning**, 6 costumes per master, Adv
 ### ALSO
 Make sure to report all bugs that you find in issues. i have tested the game on my iPhone 16 Pro, my Powerspec g910, my asus rog strix g 16, my friends legion go original, and a school provided windows laptop with minimal specs. all perform well as of now, and small graphical glitches appear on the iOS version. also make sure to give recommendations. im also making a blitz the league II recomp, and am willing to do more recomps, just not more then two actively maintained at once. so once i flesh out both peggle 2 and blitzII, i will work on another game, which might be the ps3 game PAIN. Thank you for viewing!
 
+## Building the desktop Vulkan renderer
+
+Before building ReXGlue at `f5337cd`, apply [the SDL Vulkan fix](peggle2/sdl-vulkan.patch) inside its initialized SDL submodule. This guards uniform buffer and descriptor allocations. Windows CI applies it automatically. For local Windows and Linux builds, run this from the Peggle repository root and rebuild the SDK or its static SDL library.
+
+```sh
+git -C /path/to/rexglue-sdk/thirdparty/sdl3 apply "$PWD/peggle2/sdl-vulkan.patch"
+```
+
 ## Credits & License
 
 - Built on [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and the [Xenia](https://xenia.jp) project by Ben Vanik & contributors.
