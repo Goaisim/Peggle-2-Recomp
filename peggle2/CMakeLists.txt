@@ -175,6 +175,7 @@ else()
     set(PEGGLE2_DESKTOP_SOURCES
         ${PEGGLE2_SOURCES}
         src/native_renderer.cpp
+        src/startup.cpp
         src/native_d3d9_hooks.cpp
     )
     if(WIN32)
@@ -319,3 +320,20 @@ add_custom_target(peggle2_git_sha
 add_dependencies(peggle2 peggle2_git_sha)
 set_source_files_properties(src/main.cpp PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/peggle2_build_sha.h")
+
+set(guide_sounds
+    assets/guide/blade-switch-1.wav
+    assets/guide/guide-hover.wav
+    assets/guide/guide-select.wav
+    assets/guide/guide-back.wav)
+if(APPLE AND IOS)
+    target_sources(peggle2 PRIVATE ${guide_sounds})
+    set_source_files_properties(${guide_sounds} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/guide)
+else()
+    target_link_libraries(peggle2 PRIVATE SDL3::SDL3)
+    add_custom_command(TARGET peggle2 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:peggle2>/intro" "$<TARGET_FILE_DIR:peggle2>/guide"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different assets/intro/xbox360_intro.mpg "$<TARGET_FILE_DIR:peggle2>/intro"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${guide_sounds} "$<TARGET_FILE_DIR:peggle2>/guide"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+endif()

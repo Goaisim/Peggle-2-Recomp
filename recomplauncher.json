@@ -44,7 +44,8 @@
     { "id": "Graphics" },
     { "id": "Content" },
     { "id": "Controls" },
-    { "id": "HUD" }
+    { "id": "HUD" },
+    { "id": "Extras" }
   ],
   "settings": [
     {
@@ -231,6 +232,26 @@
         { "label": "OFF (Vanilla 360)", "set": { "magical_masters": "1" } }
       ],
       "defaults": { "magical_masters": "0" }
+    },
+    {
+      "id": "startup_intro",
+      "group": "Extras",
+      "label": "Xbox 360 Startup Intro",
+      "choices": [
+        { "label": "ON", "set": { "startup_intro": "1" } },
+        { "label": "OFF", "set": { "startup_intro": "0" } }
+      ],
+      "defaults": { "startup_intro": "1" }
+    },
+    {
+      "id": "menu_swoosh",
+      "group": "Extras",
+      "label": "Menu Swoosh Audio",
+      "choices": [
+        { "label": "ON", "set": { "menu_swoosh": "1" } },
+        { "label": "OFF", "set": { "menu_swoosh": "0" } }
+      ],
+      "defaults": { "menu_swoosh": "1" }
     }
   ],
   "actions": [

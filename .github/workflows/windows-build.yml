@@ -7,6 +7,8 @@ on:
       - 'v*'
     paths:
       - 'peggle2/src/**'
+      - 'peggle2/assets/**'
+      - 'peggle2/thirdparty/**'
       - 'peggle2/resources/**'
       - 'peggle2/generated/**'
       - 'peggle2/CMakeLists.txt'
@@ -24,6 +26,8 @@ on:
     branches: [ main, master ]
     paths:
       - 'peggle2/src/**'
+      - 'peggle2/assets/**'
+      - 'peggle2/thirdparty/**'
       - 'peggle2/resources/**'
       - 'peggle2/generated/**'
       - 'peggle2/CMakeLists.txt'
@@ -269,6 +273,9 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
 
           Copy-Item "build-win\peggle2.exe" $stage
+          foreach ($folder in 'intro','guide') {
+            Copy-Item -Recurse "build-win\$folder" $stage -ErrorAction Stop
+          }
           Get-ChildItem "build-win\*.dll" | Copy-Item -Destination $stage
           if (Test-Path "build-win\shaders\compiled") {
             New-Item -ItemType Directory -Force -Path (Join-Path $stage "shaders") | Out-Null
@@ -298,7 +305,7 @@ jobs:
           if (Test-Path (Join-Path $stage "recompdata")) {
             throw "recompdata directory must not be packaged in Peggle2-Windows-x64.zip"
           }
-          $bannedExts = @(".xex",".iso",".rsb",".pak",".bik",".xma",".stfs",".xbla")
+          $bannedExts = @(".pkg",".xex",".iso",".rsb",".pak",".bik",".xma",".stfs",".xbla")
           $tomlContent = Get-Content (Join-Path $stage "peggle2.toml") -Raw
           if ($tomlContent -match 'C:|D:|game_data_root|game_path') {
             throw "peggle2.toml must not contain hardcoded local paths: $tomlContent"
@@ -326,6 +333,9 @@ jobs:
               if ($bannedExts -contains $ext) {
                 throw "Forbidden retail asset found inside zip: $($entry.FullName)"
               }
+            }
+            if (-not ($zip.Entries.FullName -match '^intro[\\/]xbox360_intro\.mpg$')) {
+              throw "Startup video missing from Windows release"
             }
             if (-not $hasRecompManifest) {
               throw "recomplauncher.json missing from root of Peggle2-Windows-x64.zip"

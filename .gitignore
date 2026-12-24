@@ -26,6 +26,8 @@ bundled_assets/
 game/
 peggle2/game/
 peggle2_assets.zip
+*.pkg
+saves/
 *.xex
 *.iso
 *.rsb

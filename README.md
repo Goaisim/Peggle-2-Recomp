@@ -28,6 +28,8 @@ Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
    - **First-launch picker**: Click **Browse Folder...** or **Browse ISO / XEX / XBLA...** when prompted. Your selection is saved to `peggle2.toml` (`game_path`) for future launches.
    - **Auto-detect**: Place your game folder, `.iso`, or XBLA container inside a `./game/` folder next to `peggle2.exe`.
    - **CLI / Drag-and-drop**: Run `peggle2.exe --game "<path>"` or drag a folder, `.iso`, XBLA container, or `Default.xex` onto `peggle2.exe`.
+   - Switch F1 tabs with LB/RB, Q/E, Tab, or a click. Use the D-pad, left stick, or arrows to move and adjust. A or Enter selects. B or Esc closes. F6 toggles ScreenWatcher outlines while F1 is open and recording during play.
+   - **Extras** controls guide sounds and the desktop startup movie. Skip with A, Start, Esc, or a click. Set `PEGGLE_SKIP_INTRO=1` to bypass it. The optional `startup_intro_path` in `peggle2_settings.ini` accepts an absolute or executable-relative 1280×720 MPEG-PS file with MPEG-1 video and MP2 audio. The decoder is [PL_MPEG](https://github.com/phoboslab/pl_mpeg) (MIT).
    - Press **F1** in-game for Graphics (**D3D12** / **Vulkan**, **FSR 1.0**, **EDRAM Mode**, **40 Hz** / **VSync**), Controls, HUD, and **Change Game Source**.
 
 ### iOS (ARM64)
@@ -74,4 +76,5 @@ git -C /path/to/rexglue-sdk/thirdparty/sdl3 apply "$PWD/peggle2/sdl-vulkan.patch
 - Built on [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and the [Xenia](https://xenia.jp) project by Ben Vanik & contributors.
 - Released under the [MIT License](LICENSE).
 - PS4 DLC and Texture Implementation adapted from [ChanseyIsTheBest/peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx) (GPL-3.0).
+- AI development assistance from OpenAI Codex and Google Antigravity.
 - Early Linux port, `HostKeyTracker` desktop input, shutdown cleanup, and POSIX synchronization fixes contributed by [Danrarbc](https://github.com/Danrarbc) (#4).

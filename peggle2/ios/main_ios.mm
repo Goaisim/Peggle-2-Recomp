@@ -1,6 +1,17 @@
 // Native iOS UIKit shell, CAMetalLayer view, target-rate ProMotion display link, Documents/Bundle asset
 // paths, GCController input, and UITouch -> ScreenWatcher / Balljector aim bridge.
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+
+void PlayGuideSound(const char* name) {
+  static AVAudioPlayer* player;
+  NSURL* url = [[NSBundle mainBundle] URLForResource:[NSString stringWithUTF8String:name]
+                                     withExtension:@"wav" subdirectory:@"guide"];
+  if (!url) return;
+  player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
+  player.volume = 0.55f;
+  [player play];
+}
 #import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>

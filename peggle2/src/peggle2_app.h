@@ -5,6 +5,7 @@
 #pragma once
 
 #include <rex/rex_app.h>
+#include <rex/ui/imgui_dialog.h>
 
 class Peggle2App : public rex::ReXApp {
  public:
@@ -31,4 +32,9 @@ class Peggle2App : public rex::ReXApp {
   // std::unique_ptr<rex::ui::AchievementNotificationDialog>
   // CreateAchievementNotificationDialog() override;
   void OnShutdown() override;
+
+ private:
+  std::optional<rex::PathConfig> FinishPaths(const rex::PathConfig& defaults,
+                                             std::function<void(rex::PathConfig)> resume);
+  std::unique_ptr<rex::ui::ImGuiDialog> movie_;
 };
